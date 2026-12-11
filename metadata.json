@@ -1,0 +1,6 @@
+{
+  "name": "Sri Kumaran Chits",
+  "description": "Trust Today. Wealth Tomorrow. Chit fund management platform for groups, joint memberships, monthly auctions, manual collection tracking, and winner payouts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

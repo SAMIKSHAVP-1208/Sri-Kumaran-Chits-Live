@@ -1,0 +1,3061 @@
+import { Router } from 'express';
+import multer from 'multer';
+import Decimal from 'decimal.js';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import {
+  adminInvitations,
+  auctions,
+  auditLogs,
+  businessSettings,
+  chitGroups,
+  customers,
+  membershipCustomers,
+  memberships,
+  paymentRecords,
+  payoutRecords,
+  profiles,
+  uploadedFiles,
+} from '../db/schema.ts';
+import { requireAdmin, requireAuth, requireOwner, type AuthRequest } from '../middleware/auth.ts';
+import {
+  calculateAuction,
+  calculatePaymentSummary,
+  calculatePayoutSummary,
+  generateMonthlySchedule,
+  GLOBAL_INTEREST_RATE_STR,
+  MAX_CUSTOMERS_PER_SLOT,
+  sumMoney,
+} from '../utils/chitCalculations.ts';
+import { todayISO } from '../utils/formatters.ts';
+import {
+  getMembershipCustomersMap,
+  getOrCreateBusinessSettings,
+  handleDbError,
+  isValidUuid,
+  recordAuditLog,
+} from './helpers.ts';
+
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_UPLOAD_MIMES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPG, PNG, WebP images and PDF documents up to 5 MB are allowed.'));
+    }
+  },
+});
+
+const router = Router();
+router.use(requireAuth, requireAdmin);
+
+function formatAuctionWithGroup(
+  a: typeof auctions.$inferSelect,
+  g: typeof chitGroups.$inferSelect,
+  winningMembershipNumber: number | null,
+) {
+  const preview =
+    a.status === 'Finalized' && a.monthlyPayPerSlot !== null && a.cashInHand !== null
+      ? {
+          interestAmount: a.interestAmount ?? '0.00',
+          discountMultiplier: a.isSpecialMonth
+            ? 0
+            : (a.totalSlotsSnapshot ?? g.totalSlots) - a.monthNumber + 1,
+          discountAmount: a.discountAmount ?? '0.00',
+          afterDiscountAmount: a.afterDiscountAmount ?? a.chitAmountSnapshot ?? g.chitAmount,
+          monthlyPayPerSlot: a.monthlyPayPerSlot,
+          ownerCommission: a.ownerCommission ?? '0.00',
+          cashInHand: a.cashInHand,
+          isSpecialMonth: a.isSpecialMonth,
+          specialMonthReason: a.isSpecialMonth
+            ? a.monthNumber === 2 && (a.durationMonthsSnapshot ?? g.durationMonths) === 2
+              ? 'Second & Final Month (Special Rule)'
+              : a.monthNumber === 2
+                ? 'Second Month (Special Rule)'
+                : 'Final Month (Special Rule)'
+            : null,
+        }
+      : calculateAuction({
+          chitAmount: g.chitAmount,
+          totalSlots: g.totalSlots,
+          durationMonths: g.durationMonths,
+          monthNumber: a.monthNumber,
+          ownerCommission: g.ownerCommission,
+        });
+
+  return {
+    id: a.id,
+    chitGroupId: a.chitGroupId,
+    chitGroupName: g.name,
+    chitAmount: a.status === 'Finalized' && a.chitAmountSnapshot ? a.chitAmountSnapshot : g.chitAmount,
+    totalSlots: a.status === 'Finalized' && a.totalSlotsSnapshot ? a.totalSlotsSnapshot : g.totalSlots,
+    durationMonths:
+      a.status === 'Finalized' && a.durationMonthsSnapshot
+        ? a.durationMonthsSnapshot
+        : g.durationMonths,
+    configuredCommission:
+      a.status === 'Finalized' && a.ownerCommission !== null
+        ? a.ownerCommission
+        : g.ownerCommission,
+    monthNumber: a.monthNumber,
+    scheduledDate: a.scheduledDate,
+    dueDate: a.dueDate,
+    actualAuctionDate: a.actualAuctionDate,
+    status: a.status,
+    winningMembershipId: a.winningMembershipId,
+    winningMembershipNumber,
+    winningCustomersSnapshot: a.winningCustomersSnapshot,
+    isSpecialMonth: a.isSpecialMonth,
+    chitAmountSnapshot: a.chitAmountSnapshot,
+    totalSlotsSnapshot: a.totalSlotsSnapshot,
+    durationMonthsSnapshot: a.durationMonthsSnapshot,
+    interestRateSnapshot: a.interestRateSnapshot,
+    interestAmount: a.interestAmount,
+    discountAmount: a.discountAmount,
+    afterDiscountAmount: a.afterDiscountAmount,
+    monthlyPayPerSlot: a.monthlyPayPerSlot,
+    ownerCommission: a.ownerCommission,
+    cashInHand: a.cashInHand,
+    remarks: a.remarks,
+    finalizedAt: a.finalizedAt ? a.finalizedAt.toISOString() : null,
+    preview,
+  };
+}
+
+// ---------- DASHBOARD ----------
+router.get('/dashboard', async (_req: AuthRequest, res) => {
+  try {
+    const today = todayISO();
+    const [allGroups, allCustomers, allMemberships, allMc, allAuctions, allPayments, pendingProfiles] =
+      await Promise.all([
+        db.select().from(chitGroups).orderBy(desc(chitGroups.createdAt)),
+        db.select().from(customers).orderBy(desc(customers.createdAt)),
+        db.select().from(memberships),
+        db.select().from(membershipCustomers),
+        db.select().from(auctions).orderBy(asc(auctions.scheduledDate), asc(auctions.monthNumber)),
+        db.select().from(paymentRecords).orderBy(desc(paymentRecords.paymentDate), desc(paymentRecords.createdAt)),
+        db
+          .select({ id: profiles.id })
+          .from(profiles)
+          .where(and(eq(profiles.role, 'customer'), eq(profiles.status, 'pending'))),
+      ]);
+
+    const visibleGroups = allGroups.filter((g) => !g.isArchived);
+    const activeChits = visibleGroups.filter((g) => g.status === 'Active').length;
+    const upcomingChits = visibleGroups.filter(
+      (g) => g.status === 'Upcoming' || g.status === 'Registration Open',
+    ).length;
+    const totalMembers = allCustomers.filter((c) => c.isActive).length;
+    const totalActiveSlots = allMemberships.filter((m) => m.status === 'Active').length;
+
+    const todaysCollections = sumMoney(
+      allPayments.filter((p) => p.paymentDate === today).map((p) => p.amount),
+    );
+
+    const groupMap = new Map(allGroups.map((g) => [g.id, g]));
+    const customerMap = new Map(allCustomers.map((c) => [c.id, c]));
+    const membershipMap = new Map(allMemberships.map((m) => [m.id, m]));
+
+    // Compute pending collections across finalized auctions for non-withdrawn memberships
+    let pendingDec = new Decimal(0);
+    const finalizedAuctions = allAuctions.filter((a) => a.status === 'Finalized');
+
+    const paymentsByAuctionMembership = new Map<string, string[]>();
+    for (const p of allPayments) {
+      const key = `${p.auctionId}:${p.membershipId}`;
+      const list = paymentsByAuctionMembership.get(key) ?? [];
+      list.push(p.amount);
+      paymentsByAuctionMembership.set(key, list);
+    }
+
+    const expectedByGroup = new Map<string, Decimal>();
+    const collectedByGroup = new Map<string, Decimal>();
+    for (const p of allPayments) {
+      const prev = collectedByGroup.get(p.chitGroupId) ?? new Decimal(0);
+      collectedByGroup.set(p.chitGroupId, prev.plus(p.amount));
+    }
+
+    for (const a of finalizedAuctions) {
+      const expectedPerSlot = new Decimal(a.monthlyPayPerSlot ?? '0');
+      const groupMemberships = allMemberships.filter(
+        (m) => m.chitGroupId === a.chitGroupId && m.status !== 'Withdrawn',
+      );
+      const prevExpected = expectedByGroup.get(a.chitGroupId) ?? new Decimal(0);
+      expectedByGroup.set(
+        a.chitGroupId,
+        prevExpected.plus(expectedPerSlot.times(groupMemberships.length)),
+      );
+
+      for (const m of groupMemberships) {
+        const paidList = paymentsByAuctionMembership.get(`${a.id}:${m.id}`) ?? [];
+        const summary = calculatePaymentSummary(expectedPerSlot, paidList, a.dueDate, today);
+        pendingDec = pendingDec.plus(summary.remainingBalance);
+      }
+    }
+
+    const upcomingAuctionsList = allAuctions
+      .filter((a) => {
+        const g = groupMap.get(a.chitGroupId);
+        return (
+          a.status === 'Scheduled' &&
+          g &&
+          !g.isArchived &&
+          g.status !== 'Closed' &&
+          g.status !== 'Completed'
+        );
+      })
+      .slice(0, 6)
+      .map((a) => {
+        const g = groupMap.get(a.chitGroupId)!;
+        const preview = calculateAuction({
+          chitAmount: g.chitAmount,
+          totalSlots: g.totalSlots,
+          durationMonths: g.durationMonths,
+          monthNumber: a.monthNumber,
+          ownerCommission: g.ownerCommission,
+        });
+        return {
+          id: a.id,
+          chitGroupId: g.id,
+          chitGroupName: g.name,
+          monthNumber: a.monthNumber,
+          durationMonths: g.durationMonths,
+          scheduledDate: a.scheduledDate,
+          isSpecialMonth: a.isSpecialMonth,
+          monthlyPayPerSlot: preview.monthlyPayPerSlot,
+          cashInHand: preview.cashInHand,
+        };
+      });
+
+    const totalUpcomingAuctions = allAuctions.filter((a) => {
+      const g = groupMap.get(a.chitGroupId);
+      return (
+        a.status === 'Scheduled' &&
+        g &&
+        !g.isArchived &&
+        g.status !== 'Closed' &&
+        g.status !== 'Completed'
+      );
+    }).length;
+
+    const recentPayments = allPayments.slice(0, 8).map((p) => ({
+      id: p.id,
+      chitGroupName: groupMap.get(p.chitGroupId)?.name ?? 'Unknown Chit',
+      monthNumber: p.monthNumber,
+      membershipNumber: membershipMap.get(p.membershipId)?.membershipNumber ?? 0,
+      paidByCustomerName: customerMap.get(p.paidByCustomerId)?.fullName ?? 'Member',
+      amount: p.amount,
+      paymentDate: p.paymentDate,
+      paymentMethod: p.paymentMethod,
+      referenceNumber: p.referenceNumber,
+    }));
+
+    const recentMembers = allCustomers.slice(0, 6).map((c) => ({
+      id: c.id,
+      fullName: c.fullName,
+      phone: c.phone,
+      isActive: c.isActive,
+      membershipCount: allMc.filter((link) => link.customerId === c.id).length,
+      createdAt: c.createdAt.toISOString(),
+    }));
+
+    const chitSummaries = visibleGroups.slice(0, 6).map((g) => {
+      const groupMemberships = allMemberships.filter(
+        (m) => m.chitGroupId === g.id && m.status !== 'Withdrawn',
+      );
+      const groupMemberIds = new Set(groupMemberships.map((m) => m.id));
+      const uniqueCustomers = new Set(
+        allMc.filter((l) => groupMemberIds.has(l.membershipId)).map((l) => l.customerId),
+      );
+      const finalizedCount = finalizedAuctions.filter((a) => a.chitGroupId === g.id).length;
+      return {
+        id: g.id,
+        name: g.name,
+        chitAmount: g.chitAmount,
+        durationMonths: g.durationMonths,
+        totalSlots: g.totalSlots,
+        filledSlots: groupMemberships.length,
+        individualCustomerCount: uniqueCustomers.size,
+        finalizedAuctions: finalizedCount,
+        status: g.status,
+        totalExpected: (expectedByGroup.get(g.id) ?? new Decimal(0)).toFixed(2),
+        totalCollected: (collectedByGroup.get(g.id) ?? new Decimal(0)).toFixed(2),
+      };
+    });
+
+    // Monthly collection overview for the last 6 months
+    const now = new Date();
+    const monthlyCollections: Array<{ monthKey: string; label: string; amount: string }> = [];
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const label = d.toLocaleDateString('en-IN', {
+        month: 'short',
+        year: '2-digit',
+        timeZone: 'UTC',
+      });
+      const total = sumMoney(
+        allPayments.filter((p) => p.paymentDate.startsWith(key)).map((p) => p.amount),
+      );
+      monthlyCollections.push({ monthKey: key, label, amount: total });
+    }
+
+    res.json({
+      summary: {
+        activeChits,
+        upcomingChits,
+        totalMembers,
+        totalActiveSlots,
+        todaysCollections,
+        pendingCollections: pendingDec.toFixed(2),
+        upcomingAuctions: totalUpcomingAuctions,
+        pendingApprovals: pendingProfiles.length,
+      },
+      recentPayments,
+      upcomingAuctions: upcomingAuctionsList,
+      recentMembers,
+      chitSummaries,
+      monthlyCollections,
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load dashboard summary.');
+  }
+});
+
+// ---------- CHIT GROUPS ----------
+router.get('/chit-groups', async (req: AuthRequest, res) => {
+  try {
+    const includeArchived = req.query['includeArchived'] === 'true';
+    const [groups, allMemberships, allMc, allAuctions, allPayments] = await Promise.all([
+      db.select().from(chitGroups).orderBy(desc(chitGroups.createdAt)),
+      db.select().from(memberships),
+      db.select().from(membershipCustomers),
+      db.select().from(auctions),
+      db.select().from(paymentRecords),
+    ]);
+
+    const filtered = includeArchived ? groups : groups.filter((g) => !g.isArchived);
+
+    const items = filtered.map((g) => {
+      const gMemberships = allMemberships.filter(
+        (m) => m.chitGroupId === g.id && m.status !== 'Withdrawn',
+      );
+      const mIds = new Set(gMemberships.map((m) => m.id));
+      const individualCount = new Set(
+        allMc.filter((l) => mIds.has(l.membershipId)).map((l) => l.customerId),
+      ).size;
+      const gFinalized = allAuctions.filter(
+        (a) => a.chitGroupId === g.id && a.status === 'Finalized',
+      );
+      const totalExpected = sumMoney(
+        gFinalized.map((a) => new Decimal(a.monthlyPayPerSlot ?? '0').times(gMemberships.length)),
+      );
+      const totalCollected = sumMoney(
+        allPayments.filter((p) => p.chitGroupId === g.id).map((p) => p.amount),
+      );
+
+      return {
+        id: g.id,
+        name: g.name,
+        chitAmount: g.chitAmount,
+        durationMonths: g.durationMonths,
+        totalSlots: g.totalSlots,
+        startDate: g.startDate,
+        monthlyDueDay: g.monthlyDueDay,
+        auctionDay: g.auctionDay,
+        ownerCommission: g.ownerCommission,
+        interestRate: g.interestRate,
+        status: g.status,
+        isArchived: g.isArchived,
+        notes: g.notes,
+        filledSlots: gMemberships.length,
+        individualCustomerCount: individualCount,
+        finalizedAuctions: gFinalized.length,
+        totalExpected,
+        totalCollected,
+        createdAt: g.createdAt.toISOString(),
+      };
+    });
+
+    res.json({ chitGroups: items });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load chit groups.');
+  }
+});
+
+router.post('/chit-groups', async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const name = String(body.name ?? '').trim();
+    const chitAmountRaw = String(body.chitAmount ?? '').trim();
+    const durationMonths = Number(body.durationMonths);
+    const totalSlots = Number(body.totalSlots);
+    const startDate = String(body.startDate ?? '').trim();
+    const monthlyDueDay = Number(body.monthlyDueDay);
+    const auctionDay = Number(body.auctionDay);
+    const ownerCommissionRaw =
+      body.ownerCommission !== undefined && body.ownerCommission !== ''
+        ? String(body.ownerCommission).trim()
+        : '2000';
+    const status = String(body.status ?? 'Upcoming');
+    const notes = String(body.notes ?? '').trim();
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Please provide a unique chit name.' });
+      return;
+    }
+
+    let chitAmountDec: Decimal;
+    let commissionDec: Decimal;
+    try {
+      chitAmountDec = new Decimal(chitAmountRaw);
+      commissionDec = new Decimal(ownerCommissionRaw);
+    } catch {
+      res.status(400).json({ error: 'Please enter valid numeric amounts.' });
+      return;
+    }
+
+    if (chitAmountDec.lte(0)) {
+      res.status(400).json({ error: 'Chit amount must be greater than zero.' });
+      return;
+    }
+    if (commissionDec.lt(0)) {
+      res.status(400).json({ error: 'Owner commission cannot be negative.' });
+      return;
+    }
+    if (!Number.isInteger(durationMonths) || durationMonths < 1 || durationMonths > 120) {
+      res.status(400).json({ error: 'Duration must be between 1 and 120 months.' });
+      return;
+    }
+    if (!Number.isInteger(totalSlots) || totalSlots < 1 || totalSlots > 500) {
+      res.status(400).json({ error: 'Total membership slots must be between 1 and 500.' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      res.status(400).json({ error: 'Start date must be in YYYY-MM-DD format.' });
+      return;
+    }
+    if (!Number.isInteger(monthlyDueDay) || monthlyDueDay < 1 || monthlyDueDay > 28) {
+      res.status(400).json({ error: 'Monthly due day must be between 1 and 28.' });
+      return;
+    }
+    if (!Number.isInteger(auctionDay) || auctionDay < 1 || auctionDay > 28) {
+      res.status(400).json({ error: 'Auction day must be between 1 and 28.' });
+      return;
+    }
+
+    const allowedStatuses = new Set([
+      'Upcoming',
+      'Registration Open',
+      'Active',
+      'Completed',
+      'Closed',
+    ]);
+    if (!allowedStatuses.has(status)) {
+      res.status(400).json({ error: 'Invalid chit group status.' });
+      return;
+    }
+
+    const scheduleRows = generateMonthlySchedule(startDate, durationMonths, auctionDay, monthlyDueDay);
+
+    const created = await db.transaction(async (tx) => {
+      const [group] = await tx
+        .insert(chitGroups)
+        .values({
+          name,
+          chitAmount: chitAmountDec.toFixed(2),
+          durationMonths,
+          totalSlots,
+          startDate,
+          monthlyDueDay,
+          auctionDay,
+          ownerCommission: commissionDec.toFixed(2),
+          interestRate: GLOBAL_INTEREST_RATE_STR, // Globally fixed at 1.4%
+          status,
+          notes,
+          createdBy: req.profile!.id,
+        })
+        .returning();
+
+      await tx.insert(auctions).values(
+        scheduleRows.map((row) => ({
+          chitGroupId: group.id,
+          monthNumber: row.monthNumber,
+          scheduledDate: row.scheduledDate,
+          dueDate: row.dueDate,
+          isSpecialMonth: row.isSpecialMonth,
+          status: 'Scheduled',
+        })),
+      );
+
+      return group;
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'CREATE_CHIT_GROUP',
+      entityType: 'chit_group',
+      entityId: created.id,
+      summary: `Created chit group "${created.name}" with ${durationMonths} monthly auction slots.`,
+      details: {
+        name: created.name,
+        chitAmount: created.chitAmount,
+        durationMonths,
+        totalSlots,
+        ownerCommission: created.ownerCommission,
+      },
+    });
+
+    res.status(201).json({ chitGroup: created });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to create chit group.');
+  }
+});
+
+router.get('/chit-groups/:id', async (req: AuthRequest, res) => {
+  try {
+    const groupId = String(req.params['id'] ?? '');
+    if (!isValidUuid(groupId)) {
+      res.status(400).json({ error: 'Invalid chit group reference.' });
+      return;
+    }
+
+    const [group] = await db.select().from(chitGroups).where(eq(chitGroups.id, groupId)).limit(1);
+    if (!group) {
+      res.status(404).json({ error: 'Chit group not found.' });
+      return;
+    }
+
+    const [groupMemberships, groupAuctions, groupPayments, groupPayouts] = await Promise.all([
+      db
+        .select()
+        .from(memberships)
+        .where(eq(memberships.chitGroupId, groupId))
+        .orderBy(asc(memberships.membershipNumber)),
+      db
+        .select()
+        .from(auctions)
+        .where(eq(auctions.chitGroupId, groupId))
+        .orderBy(asc(auctions.monthNumber)),
+      db
+        .select()
+        .from(paymentRecords)
+        .where(eq(paymentRecords.chitGroupId, groupId))
+        .orderBy(desc(paymentRecords.paymentDate), desc(paymentRecords.createdAt)),
+      db
+        .select()
+        .from(payoutRecords)
+        .where(eq(payoutRecords.chitGroupId, groupId))
+        .orderBy(desc(payoutRecords.payoutDate), desc(payoutRecords.createdAt)),
+    ]);
+
+    const membershipIds = groupMemberships.map((m) => m.id);
+    const mcMap = await getMembershipCustomersMap(membershipIds);
+
+    const wonByMembership = new Map<string, number>();
+    for (const a of groupAuctions) {
+      if (a.status === 'Finalized' && a.winningMembershipId) {
+        wonByMembership.set(a.winningMembershipId, a.monthNumber);
+      }
+    }
+
+    const membershipNumberMap = new Map(groupMemberships.map((m) => [m.id, m.membershipNumber]));
+
+    const hydratedMemberships = groupMemberships.map((m) => {
+      const linked = mcMap.get(m.id) ?? [];
+      return {
+        id: m.id,
+        chitGroupId: m.chitGroupId,
+        membershipNumber: m.membershipNumber,
+        joiningDate: m.joiningDate,
+        status: m.status,
+        notes: m.notes,
+        isJoint: linked.length === 2,
+        hasWon: wonByMembership.has(m.id),
+        wonMonthNumber: wonByMembership.get(m.id) ?? null,
+        customers: linked,
+      };
+    });
+
+    const hydratedAuctions = groupAuctions.map((a) =>
+      formatAuctionWithGroup(
+        a,
+        group,
+        a.winningMembershipId ? (membershipNumberMap.get(a.winningMembershipId) ?? null) : null,
+      ),
+    );
+
+    // Fetch names for customer payers/payees, recorders, and uploaded files
+    const customerIds = new Set<string>();
+    const profileIds = new Set<string>();
+    const fileIds = new Set<string>();
+    for (const p of groupPayments) {
+      customerIds.add(p.paidByCustomerId);
+      if (p.recordedBy) profileIds.add(p.recordedBy);
+      if (p.receiptFileId) fileIds.add(p.receiptFileId);
+    }
+    for (const po of groupPayouts) {
+      if (po.paidToCustomerId) customerIds.add(po.paidToCustomerId);
+      if (po.recordedBy) profileIds.add(po.recordedBy);
+      if (po.proofFileId) fileIds.add(po.proofFileId);
+    }
+
+    const [custRows, profRows, fileRows] = await Promise.all([
+      customerIds.size
+        ? db
+            .select({ id: customers.id, fullName: customers.fullName })
+            .from(customers)
+            .where(inArray(customers.id, [...customerIds]))
+        : [],
+      profileIds.size
+        ? db
+            .select({ id: profiles.id, fullName: profiles.fullName, email: profiles.email })
+            .from(profiles)
+            .where(inArray(profiles.id, [...profileIds]))
+        : [],
+      fileIds.size
+        ? db
+            .select({ id: uploadedFiles.id, fileName: uploadedFiles.fileName })
+            .from(uploadedFiles)
+            .where(inArray(uploadedFiles.id, [...fileIds]))
+        : [],
+    ]);
+
+    const custNameMap = new Map(custRows.map((c) => [c.id, c.fullName]));
+    const profNameMap = new Map(profRows.map((p) => [p.id, p.fullName || p.email]));
+    const fileNameMap = new Map(fileRows.map((f) => [f.id, f.fileName]));
+
+    const activeMemberships = hydratedMemberships.filter((m) => m.status !== 'Withdrawn');
+    const uniqueCustomerIds = new Set(
+      activeMemberships.flatMap((m) => m.customers.map((c) => c.customerId)),
+    );
+
+    const finalizedAuctions = hydratedAuctions.filter((a) => a.status === 'Finalized');
+    const totalExpected = sumMoney(
+      finalizedAuctions.map((a) =>
+        new Decimal(a.monthlyPayPerSlot ?? '0').times(activeMemberships.length),
+      ),
+    );
+    const totalCollected = sumMoney(groupPayments.map((p) => p.amount));
+
+    // Winner payout summaries for finalized auctions
+    const winnerPayouts = finalizedAuctions
+      .filter((a) => a.winningMembershipId)
+      .map((a) => {
+        const linkedCustomers = (mcMap.get(a.winningMembershipId!) ?? []).map((c) => ({
+          customerId: c.customerId,
+          fullName: c.fullName,
+          phone: c.phone,
+        }));
+        const entries = groupPayouts
+          .filter((po) => po.auctionId === a.id)
+          .map((po) => ({
+            id: po.id,
+            chitGroupId: po.chitGroupId,
+            chitGroupName: group.name,
+            auctionId: po.auctionId,
+            monthNumber: a.monthNumber,
+            membershipId: po.membershipId,
+            membershipNumber: membershipNumberMap.get(po.membershipId) ?? 0,
+            paidToCustomerId: po.paidToCustomerId,
+            paidToCustomerName: po.paidToCustomerId
+              ? (custNameMap.get(po.paidToCustomerId) ?? null)
+              : null,
+            amount: po.amount,
+            payoutDate: po.payoutDate,
+            paymentMethod: po.paymentMethod,
+            referenceNumber: po.referenceNumber,
+            remarks: po.remarks,
+            proofFileId: po.proofFileId,
+            proofFileName: po.proofFileId ? (fileNameMap.get(po.proofFileId) ?? null) : null,
+            recordedByName: po.recordedBy ? (profNameMap.get(po.recordedBy) ?? null) : null,
+            createdAt: po.createdAt.toISOString(),
+          }));
+
+        const summary = calculatePayoutSummary(
+          a.cashInHand ?? '0',
+          entries.map((e) => e.amount),
+        );
+
+        return {
+          auctionId: a.id,
+          chitGroupId: group.id,
+          chitGroupName: group.name,
+          monthNumber: a.monthNumber,
+          auctionDate: a.actualAuctionDate ?? a.scheduledDate,
+          membershipId: a.winningMembershipId!,
+          membershipNumber: a.winningMembershipNumber ?? 0,
+          winnerNames:
+            a.winningCustomersSnapshot ||
+            linkedCustomers.map((c) => c.fullName).join(' & ') ||
+            'Winner',
+          winnerCustomers: linkedCustomers,
+          cashInHand: summary.cashInHand,
+          totalPaid: summary.totalPaid,
+          remainingBalance: summary.remainingBalance,
+          excessAmount: summary.excessAmount,
+          status: summary.status,
+          payouts: entries,
+        };
+      });
+
+    res.json({
+      chitGroup: {
+        id: group.id,
+        name: group.name,
+        chitAmount: group.chitAmount,
+        durationMonths: group.durationMonths,
+        totalSlots: group.totalSlots,
+        startDate: group.startDate,
+        monthlyDueDay: group.monthlyDueDay,
+        auctionDay: group.auctionDay,
+        ownerCommission: group.ownerCommission,
+        interestRate: group.interestRate,
+        status: group.status,
+        isArchived: group.isArchived,
+        notes: group.notes,
+        filledSlots: activeMemberships.length,
+        individualCustomerCount: uniqueCustomerIds.size,
+        finalizedAuctions: finalizedAuctions.length,
+        totalExpected,
+        totalCollected,
+        createdAt: group.createdAt.toISOString(),
+      },
+      memberships: hydratedMemberships,
+      auctions: hydratedAuctions,
+      winnerPayouts,
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load chit group details.');
+  }
+});
+
+router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
+  try {
+    const groupId = String(req.params['id'] ?? '');
+    if (!isValidUuid(groupId)) {
+      res.status(400).json({ error: 'Invalid chit group reference.' });
+      return;
+    }
+
+    const [existing] = await db.select().from(chitGroups).where(eq(chitGroups.id, groupId)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Chit group not found.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const name = body.name !== undefined ? String(body.name).trim() : existing.name;
+    const status = body.status !== undefined ? String(body.status) : existing.status;
+    const notes = body.notes !== undefined ? String(body.notes).trim() : existing.notes;
+    const monthlyDueDay =
+      body.monthlyDueDay !== undefined ? Number(body.monthlyDueDay) : existing.monthlyDueDay;
+    const auctionDay =
+      body.auctionDay !== undefined ? Number(body.auctionDay) : existing.auctionDay;
+    const ownerCommission =
+      body.ownerCommission !== undefined
+        ? new Decimal(String(body.ownerCommission)).toFixed(2)
+        : existing.ownerCommission;
+
+    const [finalizedRow, membershipCountRow] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(auctions)
+        .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Finalized'))),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(memberships)
+        .where(and(eq(memberships.chitGroupId, groupId), sql`${memberships.status} != 'Withdrawn'`)),
+    ]);
+
+    const hasFinalized = (finalizedRow[0]?.count ?? 0) > 0;
+    const filledSlots = membershipCountRow[0]?.count ?? 0;
+
+    let totalSlots = existing.totalSlots;
+    if (body.totalSlots !== undefined && Number(body.totalSlots) !== existing.totalSlots) {
+      const requested = Number(body.totalSlots);
+      if (hasFinalized) {
+        res.status(409).json({
+          error: 'Total membership slots cannot be changed after an auction has been finalized.',
+        });
+        return;
+      }
+      if (!Number.isInteger(requested) || requested < filledSlots || requested < 1) {
+        res.status(400).json({
+          error: `Total slots must be at least the ${filledSlots} currently enrolled slot(s).`,
+        });
+        return;
+      }
+      totalSlots = requested;
+    }
+
+    let chitAmount = existing.chitAmount;
+    if (body.chitAmount !== undefined && !new Decimal(String(body.chitAmount)).eq(existing.chitAmount)) {
+      if (hasFinalized) {
+        res.status(409).json({
+          error: 'Chit amount cannot be changed after an auction has been finalized.',
+        });
+        return;
+      }
+      const amtDec = new Decimal(String(body.chitAmount));
+      if (amtDec.lte(0)) {
+        res.status(400).json({ error: 'Chit amount must be greater than zero.' });
+        return;
+      }
+      chitAmount = amtDec.toFixed(2);
+    }
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Chit name is required.' });
+      return;
+    }
+    if (new Decimal(ownerCommission).lt(0)) {
+      res.status(400).json({ error: 'Owner commission cannot be negative.' });
+      return;
+    }
+    if (!Number.isInteger(monthlyDueDay) || monthlyDueDay < 1 || monthlyDueDay > 28) {
+      res.status(400).json({ error: 'Monthly due day must be between 1 and 28.' });
+      return;
+    }
+    if (!Number.isInteger(auctionDay) || auctionDay < 1 || auctionDay > 28) {
+      res.status(400).json({ error: 'Auction day must be between 1 and 28.' });
+      return;
+    }
+
+    // Notice: interestRate remains locked at 1.40% and finalized auction snapshots are never altered.
+    const [updated] = await db
+      .update(chitGroups)
+      .set({
+        name,
+        chitAmount,
+        totalSlots,
+        monthlyDueDay,
+        auctionDay,
+        ownerCommission,
+        status,
+        notes,
+        updatedAt: new Date(),
+      })
+      .where(eq(chitGroups.id, groupId))
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_CHIT_GROUP',
+      entityType: 'chit_group',
+      entityId: updated.id,
+      summary: `Updated chit group "${updated.name}" (status: ${updated.status}, commission: ₹${updated.ownerCommission}).`,
+      details: {
+        previousCommission: existing.ownerCommission,
+        newCommission: updated.ownerCommission,
+        previousStatus: existing.status,
+        newStatus: updated.status,
+      },
+    });
+
+    res.json({ chitGroup: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update chit group.');
+  }
+});
+
+router.post('/chit-groups/:id/archive', async (req: AuthRequest, res) => {
+  try {
+    const groupId = String(req.params['id'] ?? '');
+    if (!isValidUuid(groupId)) {
+      res.status(400).json({ error: 'Invalid chit group reference.' });
+      return;
+    }
+    const isArchived = Boolean((req.body as { isArchived?: boolean }).isArchived ?? true);
+    const [updated] = await db
+      .update(chitGroups)
+      .set({ isArchived, updatedAt: new Date() })
+      .where(eq(chitGroups.id, groupId))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Chit group not found.' });
+      return;
+    }
+    await recordAuditLog({
+      actor: req.profile,
+      action: isArchived ? 'ARCHIVE_CHIT_GROUP' : 'UNARCHIVE_CHIT_GROUP',
+      entityType: 'chit_group',
+      entityId: updated.id,
+      summary: `${isArchived ? 'Archived' : 'Restored'} chit group "${updated.name}".`,
+    });
+    res.json({ chitGroup: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to archive chit group.');
+  }
+});
+
+router.delete('/chit-groups/:id', async (req: AuthRequest, res) => {
+  try {
+    const groupId = String(req.params['id'] ?? '');
+    if (!isValidUuid(groupId)) {
+      res.status(400).json({ error: 'Invalid chit group reference.' });
+      return;
+    }
+    const [group] = await db.select().from(chitGroups).where(eq(chitGroups.id, groupId)).limit(1);
+    if (!group) {
+      res.status(404).json({ error: 'Chit group not found.' });
+      return;
+    }
+    const [mCount, pCount, poCount, aCount] = await Promise.all([
+      db.select({ count: sql<number>`count(*)::int` }).from(memberships).where(eq(memberships.chitGroupId, groupId)),
+      db.select({ count: sql<number>`count(*)::int` }).from(paymentRecords).where(eq(paymentRecords.chitGroupId, groupId)),
+      db.select({ count: sql<number>`count(*)::int` }).from(payoutRecords).where(eq(payoutRecords.chitGroupId, groupId)),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(auctions)
+        .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Finalized'))),
+    ]);
+
+    if (
+      (mCount[0]?.count ?? 0) > 0 ||
+      (pCount[0]?.count ?? 0) > 0 ||
+      (poCount[0]?.count ?? 0) > 0 ||
+      (aCount[0]?.count ?? 0) > 0
+    ) {
+      res.status(409).json({
+        error:
+          'This chit group has existing memberships or financial records and cannot be permanently deleted. Close or archive it instead.',
+      });
+      return;
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(auctions).where(eq(auctions.chitGroupId, groupId));
+      await tx.delete(chitGroups).where(eq(chitGroups.id, groupId));
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'DELETE_CHIT_GROUP',
+      entityType: 'chit_group',
+      entityId: groupId,
+      summary: `Deleted unused chit group "${group.name}".`,
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to delete chit group.');
+  }
+});
+
+// ---------- CUSTOMERS ----------
+router.get('/customers', async (req: AuthRequest, res) => {
+  try {
+    const search = String(req.query['search'] ?? '').trim().toLowerCase();
+    const statusFilter = String(req.query['status'] ?? 'all');
+
+    const [allCustomers, allLinks, linkedProfiles] = await Promise.all([
+      db.select().from(customers).orderBy(asc(customers.fullName)),
+      db.select().from(membershipCustomers),
+      db
+        .select({ customerId: profiles.customerId })
+        .from(profiles)
+        .where(eq(profiles.status, 'active')),
+    ]);
+
+    const linkedCustomerSet = new Set(
+      linkedProfiles.map((p) => p.customerId).filter((id): id is string => Boolean(id)),
+    );
+
+    const list = allCustomers
+      .filter((c) => {
+        if (statusFilter === 'active' && !c.isActive) return false;
+        if (statusFilter === 'inactive' && c.isActive) return false;
+        if (search) {
+          const hay = `${c.fullName} ${c.phone} ${c.email ?? ''} ${c.address}`.toLowerCase();
+          return hay.includes(search);
+        }
+        return true;
+      })
+      .map((c) => ({
+        id: c.id,
+        fullName: c.fullName,
+        phone: c.phone,
+        email: c.email,
+        address: c.address,
+        nomineeName: c.nomineeName,
+        nomineeContact: c.nomineeContact,
+        occupation: c.occupation,
+        notes: c.notes,
+        isActive: c.isActive,
+        membershipCount: allLinks.filter((l) => l.customerId === c.id).length,
+        hasLinkedLogin: linkedCustomerSet.has(c.id),
+        createdAt: c.createdAt.toISOString(),
+      }));
+
+    res.json({ customers: list });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load customers.');
+  }
+});
+
+router.post('/customers', async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const fullName = String(body.fullName ?? '').trim();
+    const phone = String(body.phone ?? '').trim();
+    const emailRaw = String(body.email ?? '').trim().toLowerCase();
+    const email = emailRaw || null;
+    const address = String(body.address ?? '').trim();
+    const nomineeName = String(body.nomineeName ?? '').trim();
+    const nomineeContact = String(body.nomineeContact ?? '').trim();
+    const occupation = String(body.occupation ?? '').trim();
+    const notes = String(body.notes ?? '').trim();
+    const confirmDuplicate = Boolean(body.confirmDuplicate);
+
+    if (!fullName || fullName.length < 2) {
+      res.status(400).json({ error: 'Customer full name is required.' });
+      return;
+    }
+    if (!phone || phone.length < 7) {
+      res.status(400).json({ error: 'A valid phone number is required.' });
+      return;
+    }
+
+    if (!confirmDuplicate) {
+      const existing = await db
+        .select({ id: customers.id, fullName: customers.fullName })
+        .from(customers)
+        .where(eq(customers.phone, phone))
+        .limit(1);
+      if (existing[0]) {
+        res.status(409).json({
+          code: 'DUPLICATE_CUSTOMER_PHONE',
+          error: `A customer named "${existing[0].fullName}" already uses phone number ${phone}. Select their existing profile instead, or confirm to add separately.`,
+          existingCustomerId: existing[0].id,
+        });
+        return;
+      }
+    }
+
+    const [created] = await db
+      .insert(customers)
+      .values({
+        fullName,
+        phone,
+        email,
+        address,
+        nomineeName,
+        nomineeContact,
+        occupation,
+        notes,
+      })
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'CREATE_CUSTOMER',
+      entityType: 'customer',
+      entityId: created.id,
+      summary: `Added customer "${created.fullName}" (${created.phone}).`,
+    });
+
+    res.status(201).json({ customer: created });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to create customer.');
+  }
+});
+
+router.get('/customers/:id', async (req: AuthRequest, res) => {
+  try {
+    const customerId = String(req.params['id'] ?? '');
+    if (!isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid customer reference.' });
+      return;
+    }
+    const [customer] = await db.select().from(customers).where(eq(customers.id, customerId)).limit(1);
+    if (!customer) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+
+    const links = await db
+      .select({ membershipId: membershipCustomers.membershipId })
+      .from(membershipCustomers)
+      .where(eq(membershipCustomers.customerId, customerId));
+    const mIds = links.map((l) => l.membershipId);
+
+    const [mRows, mcMap, linkedAccounts, recentPayments] = await Promise.all([
+      mIds.length
+        ? db
+            .select({
+              id: memberships.id,
+              chitGroupId: memberships.chitGroupId,
+              chitGroupName: chitGroups.name,
+              chitAmount: chitGroups.chitAmount,
+              durationMonths: chitGroups.durationMonths,
+              chitStatus: chitGroups.status,
+              membershipNumber: memberships.membershipNumber,
+              joiningDate: memberships.joiningDate,
+              status: memberships.status,
+              notes: memberships.notes,
+            })
+            .from(memberships)
+            .innerJoin(chitGroups, eq(memberships.chitGroupId, chitGroups.id))
+            .where(inArray(memberships.id, mIds))
+            .orderBy(asc(chitGroups.name))
+        : [],
+      getMembershipCustomersMap(mIds),
+      db
+        .select({
+          id: profiles.id,
+          email: profiles.email,
+          status: profiles.status,
+          createdAt: profiles.createdAt,
+        })
+        .from(profiles)
+        .where(eq(profiles.customerId, customerId)),
+      db
+        .select({
+          id: paymentRecords.id,
+          chitGroupName: chitGroups.name,
+          monthNumber: paymentRecords.monthNumber,
+          membershipNumber: memberships.membershipNumber,
+          amount: paymentRecords.amount,
+          paymentDate: paymentRecords.paymentDate,
+          paymentMethod: paymentRecords.paymentMethod,
+          referenceNumber: paymentRecords.referenceNumber,
+        })
+        .from(paymentRecords)
+        .innerJoin(chitGroups, eq(paymentRecords.chitGroupId, chitGroups.id))
+        .innerJoin(memberships, eq(paymentRecords.membershipId, memberships.id))
+        .where(eq(paymentRecords.paidByCustomerId, customerId))
+        .orderBy(desc(paymentRecords.paymentDate))
+        .limit(20),
+    ]);
+
+    const customerMemberships = mRows.map((m) => {
+      const members = mcMap.get(m.id) ?? [];
+      return {
+        ...m,
+        isJoint: members.length === 2,
+        customers: members,
+      };
+    });
+
+    res.json({
+      customer,
+      memberships: customerMemberships,
+      linkedAccounts,
+      paymentsMade: recentPayments,
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load customer profile.');
+  }
+});
+
+router.put('/customers/:id', async (req: AuthRequest, res) => {
+  try {
+    const customerId = String(req.params['id'] ?? '');
+    if (!isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid customer reference.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const fullName = String(body.fullName ?? '').trim();
+    const phone = String(body.phone ?? '').trim();
+    const emailRaw = String(body.email ?? '').trim().toLowerCase();
+
+    if (!fullName || !phone) {
+      res.status(400).json({ error: 'Full name and phone number are required.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(customers)
+      .set({
+        fullName,
+        phone,
+        email: emailRaw || null,
+        address: String(body.address ?? '').trim(),
+        nomineeName: String(body.nomineeName ?? '').trim(),
+        nomineeContact: String(body.nomineeContact ?? '').trim(),
+        occupation: String(body.occupation ?? '').trim(),
+        notes: String(body.notes ?? '').trim(),
+        updatedAt: new Date(),
+      })
+      .where(eq(customers.id, customerId))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_CUSTOMER',
+      entityType: 'customer',
+      entityId: updated.id,
+      summary: `Updated customer details for "${updated.fullName}".`,
+    });
+
+    res.json({ customer: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update customer.');
+  }
+});
+
+router.post('/customers/:id/toggle-active', async (req: AuthRequest, res) => {
+  try {
+    const customerId = String(req.params['id'] ?? '');
+    if (!isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid customer reference.' });
+      return;
+    }
+    const [existing] = await db.select().from(customers).where(eq(customers.id, customerId)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Customer not found.' });
+      return;
+    }
+    const nextActive = !existing.isActive;
+    const [updated] = await db
+      .update(customers)
+      .set({ isActive: nextActive, updatedAt: new Date() })
+      .where(eq(customers.id, customerId))
+      .returning();
+
+    // Note: Deactivating one joint customer does NOT remove the membership or affect the other joint customer's access.
+    await recordAuditLog({
+      actor: req.profile,
+      action: nextActive ? 'REACTIVATE_CUSTOMER' : 'DEACTIVATE_CUSTOMER',
+      entityType: 'customer',
+      entityId: updated.id,
+      summary: `${nextActive ? 'Reactivated' : 'Deactivated'} customer "${updated.fullName}".`,
+    });
+
+    res.json({ customer: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update customer status.');
+  }
+});
+
+// ---------- PENDING CUSTOMER LOGINS ----------
+router.get('/pending-logins', async (_req: AuthRequest, res) => {
+  try {
+    const rows = await db
+      .select({
+        id: profiles.id,
+        email: profiles.email,
+        fullName: profiles.fullName,
+        phone: profiles.phone,
+        registrationNote: profiles.registrationNote,
+        status: profiles.status,
+        createdAt: profiles.createdAt,
+      })
+      .from(profiles)
+      .where(and(eq(profiles.role, 'customer'), inArray(profiles.status, ['pending', 'suspended'])))
+      .orderBy(desc(profiles.createdAt));
+
+    res.json({
+      pendingLogins: rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() })),
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load pending customer logins.');
+  }
+});
+
+router.post('/pending-logins/:profileId/approve', async (req: AuthRequest, res) => {
+  try {
+    const profileId = String(req.params['profileId'] ?? '');
+    if (!isValidUuid(profileId)) {
+      res.status(400).json({ error: 'Invalid account reference.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const createNew = Boolean(body.createNewCustomer);
+    let customerId = body.customerId ? String(body.customerId) : null;
+
+    const [targetProfile] = await db
+      .select()
+      .from(profiles)
+      .where(and(eq(profiles.id, profileId), eq(profiles.role, 'customer')))
+      .limit(1);
+    if (!targetProfile) {
+      res.status(404).json({ error: 'Customer login request not found.' });
+      return;
+    }
+
+    const result = await db.transaction(async (tx) => {
+      let linkedName = '';
+      if (createNew) {
+        const fullName = String(body.fullName ?? targetProfile.fullName).trim();
+        const phone = String(body.phone ?? targetProfile.phone).trim();
+        if (!fullName || !phone) {
+          throw new Error('VALIDATION:Full name and phone number are required to create a customer profile.');
+        }
+        const [newCust] = await tx
+          .insert(customers)
+          .values({
+            fullName,
+            phone,
+            email: targetProfile.email,
+            address: String(body.address ?? '').trim(),
+            nomineeName: String(body.nomineeName ?? '').trim(),
+            nomineeContact: String(body.nomineeContact ?? '').trim(),
+          })
+          .returning();
+        customerId = newCust.id;
+        linkedName = newCust.fullName;
+      } else {
+        if (!customerId || !isValidUuid(customerId)) {
+          throw new Error('VALIDATION:Select an existing customer profile to link this login.');
+        }
+        const [cust] = await tx
+          .select()
+          .from(customers)
+          .where(eq(customers.id, customerId))
+          .limit(1);
+        if (!cust) {
+          throw new Error('VALIDATION:Selected customer profile was not found.');
+        }
+        linkedName = cust.fullName;
+      }
+
+      const [updated] = await tx
+        .update(profiles)
+        .set({
+          customerId,
+          status: 'active',
+          role: 'customer', // Never escalate customer login during approval
+          updatedAt: new Date(),
+        })
+        .where(eq(profiles.id, profileId))
+        .returning();
+
+      return { updated, linkedName };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'APPROVE_CUSTOMER_LOGIN',
+      entityType: 'profile',
+      entityId: result.updated.id,
+      summary: `Approved customer login ${targetProfile.email} and linked to "${result.linkedName}".`,
+    });
+
+    res.json({ profile: result.updated });
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
+      res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+      return;
+    }
+    handleDbError(res, error, 'Unable to approve customer login.');
+  }
+});
+
+router.post('/pending-logins/:profileId/suspend', async (req: AuthRequest, res) => {
+  try {
+    const profileId = String(req.params['profileId'] ?? '');
+    if (!isValidUuid(profileId)) {
+      res.status(400).json({ error: 'Invalid account reference.' });
+      return;
+    }
+    const [updated] = await db
+      .update(profiles)
+      .set({ status: 'suspended', updatedAt: new Date() })
+      .where(and(eq(profiles.id, profileId), eq(profiles.role, 'customer')))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Customer login request not found.' });
+      return;
+    }
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'SUSPEND_CUSTOMER_LOGIN',
+      entityType: 'profile',
+      entityId: updated.id,
+      summary: `Suspended customer login ${updated.email}.`,
+    });
+    res.json({ profile: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update login status.');
+  }
+});
+
+// ---------- MEMBERSHIPS (INDIVIDUAL & JOINT — MAX 2 CUSTOMERS PER SLOT) ----------
+router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) => {
+  try {
+    const groupId = String(req.params['groupId'] ?? '');
+    if (!isValidUuid(groupId)) {
+      res.status(400).json({ error: 'Invalid chit group reference.' });
+      return;
+    }
+
+    const body = req.body as {
+      customerIds?: string[];
+      joiningDate?: string;
+      status?: string;
+      notes?: string;
+    };
+
+    const rawIds = Array.isArray(body.customerIds) ? body.customerIds.filter(Boolean) : [];
+    if (rawIds.length < 1) {
+      res.status(400).json({ error: 'Select at least one customer for this membership slot.' });
+      return;
+    }
+    if (rawIds.length > MAX_CUSTOMERS_PER_SLOT) {
+      res.status(400).json({
+        error: 'A single chit membership slot can have a maximum of two joint customers.',
+      });
+      return;
+    }
+    if (new Set(rawIds).size !== rawIds.length) {
+      res.status(400).json({
+        error: 'The same customer cannot be added twice to the same membership slot.',
+      });
+      return;
+    }
+    for (const cid of rawIds) {
+      if (!isValidUuid(cid)) {
+        res.status(400).json({ error: 'Invalid customer selection.' });
+        return;
+      }
+    }
+
+    const joiningDate = body.joiningDate && /^\d{4}-\d{2}-\d{2}$/.test(body.joiningDate)
+      ? body.joiningDate
+      : todayISO();
+    const status = body.status ?? 'Active';
+    const notes = String(body.notes ?? '').trim();
+
+    const created = await db.transaction(async (tx) => {
+      const groupRows = await tx.execute(
+        sql`SELECT id, name, total_slots FROM chit_groups WHERE id = ${groupId} FOR UPDATE`,
+      );
+      const groupRow = groupRows.rows[0] as
+        | { id: string; name: string; total_slots: number }
+        | undefined;
+      if (!groupRow) {
+        throw new Error('NOT_FOUND:Chit group not found.');
+      }
+
+      const existingMemberships = await tx
+        .select({
+          membershipNumber: memberships.membershipNumber,
+          status: memberships.status,
+        })
+        .from(memberships)
+        .where(eq(memberships.chitGroupId, groupId));
+
+      const occupiedSlots = existingMemberships.filter((m) => m.status !== 'Withdrawn').length;
+      if (occupiedSlots >= groupRow.total_slots) {
+        throw new Error(
+          `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
+        );
+      }
+
+      const custRows = await tx
+        .select({ id: customers.id, fullName: customers.fullName, isActive: customers.isActive })
+        .from(customers)
+        .where(inArray(customers.id, rawIds));
+      if (custRows.length !== rawIds.length) {
+        throw new Error('VALIDATION:One or more selected customers could not be found.');
+      }
+      const inactive = custRows.find((c) => !c.isActive);
+      if (inactive) {
+        throw new Error(
+          `VALIDATION:"${inactive.fullName}" is inactive. Reactivate their profile before enrolling.`,
+        );
+      }
+
+      const maxNum = existingMemberships.reduce((acc, m) => Math.max(acc, m.membershipNumber), 0);
+      const nextNumber = maxNum + 1;
+
+      const [membership] = await tx
+        .insert(memberships)
+        .values({
+          chitGroupId: groupId,
+          membershipNumber: nextNumber,
+          joiningDate,
+          status,
+          notes,
+        })
+        .returning();
+
+      await tx.insert(membershipCustomers).values(
+        rawIds.map((customerId, idx) => ({
+          membershipId: membership.id,
+          customerId,
+          slotPosition: idx + 1, // Strictly 1 or 2
+          isPrimary: idx === 0,
+        })),
+      );
+
+      const orderedNames = rawIds
+        .map((id) => custRows.find((c) => c.id === id)?.fullName ?? '')
+        .filter(Boolean);
+
+      return { membership, groupName: groupRow.name, orderedNames };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'CREATE_MEMBERSHIP',
+      entityType: 'membership',
+      entityId: created.membership.id,
+      summary: `Enrolled ${created.orderedNames.join(' & ')} (${rawIds.length === 2 ? 'Joint' : 'Individual'}) into "${created.groupName}" as Member #${created.membership.membershipNumber}.`,
+    });
+
+    res.status(201).json({ membership: created.membership });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to enroll membership slot.');
+  }
+});
+
+router.post('/memberships/:id/customers', async (req: AuthRequest, res) => {
+  try {
+    const membershipId = String(req.params['id'] ?? '');
+    const customerId = String((req.body as { customerId?: string }).customerId ?? '');
+    if (!isValidUuid(membershipId) || !isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid membership or customer selection.' });
+      return;
+    }
+
+    const info = await db.transaction(async (tx) => {
+      const mRows = await tx.execute(
+        sql`SELECT m.id, m.membership_number, g.name AS group_name FROM memberships m JOIN chit_groups g ON g.id = m.chit_group_id WHERE m.id = ${membershipId} FOR UPDATE`,
+      );
+      const mRow = mRows.rows[0] as
+        | { id: string; membership_number: number; group_name: string }
+        | undefined;
+      if (!mRow) throw new Error('NOT_FOUND:Membership slot not found.');
+
+      const existingLinks = await tx
+        .select()
+        .from(membershipCustomers)
+        .where(eq(membershipCustomers.membershipId, membershipId));
+
+      if (existingLinks.some((l) => l.customerId === customerId)) {
+        throw new Error('CONFLICT:This customer is already part of this membership slot.');
+      }
+      if (existingLinks.length >= MAX_CUSTOMERS_PER_SLOT) {
+        throw new Error(
+          'CONFLICT:This membership slot already has two joint customers. Maximum two customers are allowed per slot.',
+        );
+      }
+
+      const [cust] = await tx
+        .select()
+        .from(customers)
+        .where(eq(customers.id, customerId))
+        .limit(1);
+      if (!cust) throw new Error('NOT_FOUND:Customer not found.');
+      if (!cust.isActive) {
+        throw new Error('VALIDATION:Reactivate this customer before adding them to a slot.');
+      }
+
+      const takenPositions = new Set(existingLinks.map((l) => l.slotPosition));
+      const nextPosition = takenPositions.has(1) ? 2 : 1;
+
+      await tx.insert(membershipCustomers).values({
+        membershipId,
+        customerId,
+        slotPosition: nextPosition,
+        isPrimary: existingLinks.length === 0,
+      });
+
+      return {
+        customerName: cust.fullName,
+        membershipNumber: mRow.membership_number,
+        groupName: mRow.group_name,
+      };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'ADD_JOINT_CUSTOMER',
+      entityType: 'membership',
+      entityId: membershipId,
+      summary: `Added joint customer "${info.customerName}" to "${info.groupName}" Member #${info.membershipNumber}.`,
+    });
+
+    res.status(201).json({ ok: true });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to add joint customer to slot.');
+  }
+});
+
+router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest, res) => {
+  try {
+    const membershipId = String(req.params['id'] ?? '');
+    const customerId = String(req.params['customerId'] ?? '');
+    if (!isValidUuid(membershipId) || !isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid membership or customer reference.' });
+      return;
+    }
+
+    const info = await db.transaction(async (tx) => {
+      const mRows = await tx.execute(
+        sql`SELECT m.id, m.membership_number, g.name AS group_name FROM memberships m JOIN chit_groups g ON g.id = m.chit_group_id WHERE m.id = ${membershipId} FOR UPDATE`,
+      );
+      const mRow = mRows.rows[0] as
+        | { id: string; membership_number: number; group_name: string }
+        | undefined;
+      if (!mRow) throw new Error('NOT_FOUND:Membership slot not found.');
+
+      const existingLinks = await tx
+        .select()
+        .from(membershipCustomers)
+        .where(eq(membershipCustomers.membershipId, membershipId))
+        .orderBy(asc(membershipCustomers.slotPosition));
+
+      if (existingLinks.length <= 1) {
+        throw new Error(
+          'CONFLICT:Cannot remove the only customer from a membership slot. Mark the membership as Withdrawn instead.',
+        );
+      }
+
+      const [cust] = await tx
+        .select({ fullName: customers.fullName })
+        .from(customers)
+        .where(eq(customers.id, customerId))
+        .limit(1);
+
+      const deleted = await tx
+        .delete(membershipCustomers)
+        .where(
+          and(
+            eq(membershipCustomers.membershipId, membershipId),
+            eq(membershipCustomers.customerId, customerId),
+          ),
+        )
+        .returning();
+
+      if (!deleted[0]) {
+        throw new Error('NOT_FOUND:Customer is not assigned to this membership slot.');
+      }
+
+      // Ensure the remaining member stays primary without disturbing slot ownership
+      const remaining = existingLinks.find((l) => l.customerId !== customerId);
+      if (remaining) {
+        await tx
+          .update(membershipCustomers)
+          .set({ isPrimary: true })
+          .where(eq(membershipCustomers.id, remaining.id));
+      }
+
+      return {
+        customerName: cust?.fullName ?? 'Member',
+        membershipNumber: mRow.membership_number,
+        groupName: mRow.group_name,
+      };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'REMOVE_JOINT_CUSTOMER',
+      entityType: 'membership',
+      entityId: membershipId,
+      summary: `Removed "${info.customerName}" from "${info.groupName}" Member #${info.membershipNumber}. Remaining co-member retains the slot.`,
+    });
+
+    res.json({ ok: true });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to remove customer from joint membership.');
+  }
+});
+
+router.put('/memberships/:id', async (req: AuthRequest, res) => {
+  try {
+    const membershipId = String(req.params['id'] ?? '');
+    if (!isValidUuid(membershipId)) {
+      res.status(400).json({ error: 'Invalid membership reference.' });
+      return;
+    }
+    const body = req.body as { status?: string; joiningDate?: string; notes?: string };
+    const [existing] = await db
+      .select()
+      .from(memberships)
+      .where(eq(memberships.id, membershipId))
+      .limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Membership not found.' });
+      return;
+    }
+
+    const nextStatus = body.status ?? existing.status;
+    if (!['Active', 'Pending', 'Completed', 'Withdrawn'].includes(nextStatus)) {
+      res.status(400).json({ error: 'Invalid membership status.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(memberships)
+      .set({
+        status: nextStatus,
+        joiningDate: body.joiningDate ?? existing.joiningDate,
+        notes: body.notes !== undefined ? body.notes.trim() : existing.notes,
+        updatedAt: new Date(),
+      })
+      .where(eq(memberships.id, membershipId))
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_MEMBERSHIP',
+      entityType: 'membership',
+      entityId: updated.id,
+      summary: `Updated Member #${updated.membershipNumber} status to ${updated.status}.`,
+    });
+
+    res.json({ membership: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update membership.');
+  }
+});
+
+// ---------- MONTHLY AUCTIONS ----------
+router.get('/auctions', async (req: AuthRequest, res) => {
+  try {
+    const chitGroupId = String(req.query['chitGroupId'] ?? '').trim();
+    const statusFilter = String(req.query['status'] ?? 'all');
+
+    const [allGroups, allAuctions, allMemberships] = await Promise.all([
+      db.select().from(chitGroups),
+      db
+        .select()
+        .from(auctions)
+        .orderBy(asc(auctions.scheduledDate), asc(auctions.monthNumber)),
+      db.select({ id: memberships.id, membershipNumber: memberships.membershipNumber }).from(memberships),
+    ]);
+
+    const groupMap = new Map(allGroups.map((g) => [g.id, g]));
+    const mNumMap = new Map(allMemberships.map((m) => [m.id, m.membershipNumber]));
+
+    const filtered = allAuctions.filter((a) => {
+      const g = groupMap.get(a.chitGroupId);
+      if (!g) return false;
+      if (chitGroupId && a.chitGroupId !== chitGroupId) return false;
+      if (!chitGroupId && g.isArchived) return false;
+      if (statusFilter !== 'all' && a.status !== statusFilter) return false;
+      return true;
+    });
+
+    res.json({
+      auctions: filtered.map((a) =>
+        formatAuctionWithGroup(
+          a,
+          groupMap.get(a.chitGroupId)!,
+          a.winningMembershipId ? (mNumMap.get(a.winningMembershipId) ?? null) : null,
+        ),
+      ),
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load monthly auctions.');
+  }
+});
+
+router.put('/auctions/:id/schedule', async (req: AuthRequest, res) => {
+  try {
+    const auctionId = String(req.params['id'] ?? '');
+    if (!isValidUuid(auctionId)) {
+      res.status(400).json({ error: 'Invalid auction reference.' });
+      return;
+    }
+    const [existing] = await db.select().from(auctions).where(eq(auctions.id, auctionId)).limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Auction schedule entry not found.' });
+      return;
+    }
+    if (existing.status === 'Finalized') {
+      res.status(409).json({ error: 'Finalized auction dates and snapshots cannot be modified.' });
+      return;
+    }
+
+    const body = req.body as { scheduledDate?: string; dueDate?: string; remarks?: string };
+    const scheduledDate = body.scheduledDate ?? existing.scheduledDate;
+    const dueDate = body.dueDate ?? existing.dueDate;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+      res.status(400).json({ error: 'Dates must be in YYYY-MM-DD format.' });
+      return;
+    }
+
+    const [updated] = await db
+      .update(auctions)
+      .set({
+        scheduledDate,
+        dueDate,
+        remarks: body.remarks !== undefined ? body.remarks.trim() : existing.remarks,
+        updatedAt: new Date(),
+      })
+      .where(eq(auctions.id, auctionId))
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_AUCTION_SCHEDULE',
+      entityType: 'auction',
+      entityId: updated.id,
+      summary: `Updated Month ${updated.monthNumber} scheduled auction date to ${updated.scheduledDate} (due ${updated.dueDate}).`,
+    });
+
+    res.json({ auction: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update auction schedule.');
+  }
+});
+
+router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
+  try {
+    const auctionId = String(req.params['id'] ?? '');
+    if (!isValidUuid(auctionId)) {
+      res.status(400).json({ error: 'Invalid auction reference.' });
+      return;
+    }
+    const body = req.body as {
+      winningMembershipId?: string;
+      actualAuctionDate?: string;
+      remarks?: string;
+    };
+    const winningMembershipId = String(body.winningMembershipId ?? '');
+    if (!isValidUuid(winningMembershipId)) {
+      res.status(400).json({ error: 'Please select a winning membership slot.' });
+      return;
+    }
+    const actualAuctionDate =
+      body.actualAuctionDate && /^\d{4}-\d{2}-\d{2}$/.test(body.actualAuctionDate)
+        ? body.actualAuctionDate
+        : todayISO();
+    const remarks = String(body.remarks ?? '').trim();
+
+    const finalized = await db.transaction(async (tx) => {
+      const aRows = await tx.execute(
+        sql`SELECT * FROM auctions WHERE id = ${auctionId} FOR UPDATE`,
+      );
+      const aRow = aRows.rows[0] as { id: string; chit_group_id: string; month_number: number; status: string } | undefined;
+      if (!aRow) throw new Error('NOT_FOUND:Auction record not found.');
+      if (aRow.status === 'Finalized') {
+        throw new Error('CONFLICT:This auction month has already been finalized.');
+      }
+
+      const [group] = await tx
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.id, aRow.chit_group_id))
+        .limit(1);
+      if (!group) throw new Error('NOT_FOUND:Chit group not found.');
+
+      const [winMembership] = await tx
+        .select()
+        .from(memberships)
+        .where(
+          and(eq(memberships.id, winningMembershipId), eq(memberships.chitGroupId, group.id)),
+        )
+        .limit(1);
+      if (!winMembership) {
+        throw new Error('VALIDATION:Selected membership does not belong to this chit group.');
+      }
+      if (winMembership.status === 'Withdrawn') {
+        throw new Error('VALIDATION:A withdrawn membership cannot win an auction.');
+      }
+
+      const alreadyWon = await tx
+        .select({ monthNumber: auctions.monthNumber })
+        .from(auctions)
+        .where(
+          and(
+            eq(auctions.chitGroupId, group.id),
+            eq(auctions.status, 'Finalized'),
+            eq(auctions.winningMembershipId, winningMembershipId),
+          ),
+        )
+        .limit(1);
+      if (alreadyWon[0]) {
+        throw new Error(
+          `CONFLICT:Member #${winMembership.membershipNumber} has already won Month ${alreadyWon[0].monthNumber} in "${group.name}".`,
+        );
+      }
+
+      const winnerLinks = await tx
+        .select({ fullName: customers.fullName })
+        .from(membershipCustomers)
+        .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+        .where(eq(membershipCustomers.membershipId, winningMembershipId))
+        .orderBy(asc(membershipCustomers.slotPosition));
+
+      const winnerSnapshot = winnerLinks.map((w) => w.fullName).join(' & ') || `Member #${winMembership.membershipNumber}`;
+
+      // CRITICAL: Uses auction month number (aRow.month_number) and totalSlots (group.totalSlots),
+      // NEVER membershipNumber and NEVER individual customer profile count.
+      const calc = calculateAuction({
+        chitAmount: group.chitAmount,
+        totalSlots: group.totalSlots,
+        durationMonths: group.durationMonths,
+        monthNumber: aRow.month_number,
+        ownerCommission: group.ownerCommission,
+      });
+
+      const [updatedAuction] = await tx
+        .update(auctions)
+        .set({
+          status: 'Finalized',
+          actualAuctionDate,
+          winningMembershipId,
+          winningCustomersSnapshot: winnerSnapshot,
+          isSpecialMonth: calc.isSpecialMonth,
+          chitAmountSnapshot: calc.chitAmount,
+          totalSlotsSnapshot: calc.totalSlots,
+          durationMonthsSnapshot: calc.durationMonths,
+          interestRateSnapshot: calc.interestRate,
+          interestAmount: calc.interestAmount,
+          discountAmount: calc.discountAmount,
+          afterDiscountAmount: calc.afterDiscountAmount,
+          monthlyPayPerSlot: calc.monthlyPayPerSlot,
+          ownerCommission: calc.ownerCommission,
+          cashInHand: calc.cashInHand,
+          remarks,
+          finalizedBy: req.profile!.id,
+          finalizedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(auctions.id, auctionId))
+        .returning();
+
+      if (group.status === 'Upcoming' || group.status === 'Registration Open') {
+        await tx
+          .update(chitGroups)
+          .set({ status: 'Active', updatedAt: new Date() })
+          .where(eq(chitGroups.id, group.id));
+      }
+
+      return { updatedAuction, groupName: group.name, winnerSnapshot, membershipNumber: winMembership.membershipNumber };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'FINALIZE_AUCTION',
+      entityType: 'auction',
+      entityId: finalized.updatedAuction.id,
+      summary: `Finalized "${finalized.groupName}" Month ${finalized.updatedAuction.monthNumber} auction — Winner: Member #${finalized.membershipNumber} (${finalized.winnerSnapshot}), Monthly Pay: ₹${finalized.updatedAuction.monthlyPayPerSlot}, Cash in Hand: ₹${finalized.updatedAuction.cashInHand}.`,
+    });
+
+    res.json({ auction: finalized.updatedAuction });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to finalize auction.');
+  }
+});
+
+// ---------- COLLECTIONS & MANUAL PAYMENT TRACKING ----------
+router.get('/collections', async (req: AuthRequest, res) => {
+  try {
+    const chitGroupId = String(req.query['chitGroupId'] ?? '').trim();
+    const monthNumber = Number(req.query['monthNumber'] ?? 1);
+    if (!isValidUuid(chitGroupId) || !Number.isInteger(monthNumber) || monthNumber < 1) {
+      res.status(400).json({ error: 'Select a valid chit group and auction month.' });
+      return;
+    }
+
+    const [group] = await db.select().from(chitGroups).where(eq(chitGroups.id, chitGroupId)).limit(1);
+    if (!group) {
+      res.status(404).json({ error: 'Chit group not found.' });
+      return;
+    }
+
+    const [auction] = await db
+      .select()
+      .from(auctions)
+      .where(and(eq(auctions.chitGroupId, chitGroupId), eq(auctions.monthNumber, monthNumber)))
+      .limit(1);
+    if (!auction) {
+      res.status(404).json({ error: 'Auction schedule for this month was not found.' });
+      return;
+    }
+
+    const expectedPerSlot =
+      auction.status === 'Finalized' && auction.monthlyPayPerSlot
+        ? auction.monthlyPayPerSlot
+        : calculateAuction({
+            chitAmount: group.chitAmount,
+            totalSlots: group.totalSlots,
+            durationMonths: group.durationMonths,
+            monthNumber: auction.monthNumber,
+            ownerCommission: group.ownerCommission,
+          }).monthlyPayPerSlot;
+
+    const [groupMemberships, monthPayments] = await Promise.all([
+      db
+        .select()
+        .from(memberships)
+        .where(eq(memberships.chitGroupId, chitGroupId))
+        .orderBy(asc(memberships.membershipNumber)),
+      db
+        .select()
+        .from(paymentRecords)
+        .where(eq(paymentRecords.auctionId, auction.id))
+        .orderBy(desc(paymentRecords.paymentDate), desc(paymentRecords.createdAt)),
+    ]);
+
+    const mIds = groupMemberships.map((m) => m.id);
+    const mcMap = await getMembershipCustomersMap(mIds);
+
+    const custIds = new Set<string>(monthPayments.map((p) => p.paidByCustomerId));
+    const profIds = new Set<string>(
+      monthPayments.map((p) => p.recordedBy).filter((x): x is string => Boolean(x)),
+    );
+    const fileIds = new Set<string>(
+      monthPayments.map((p) => p.receiptFileId).filter((x): x is string => Boolean(x)),
+    );
+
+    const [custRows, profRows, fileRows] = await Promise.all([
+      custIds.size
+        ? db
+            .select({ id: customers.id, fullName: customers.fullName })
+            .from(customers)
+            .where(inArray(customers.id, [...custIds]))
+        : [],
+      profIds.size
+        ? db
+            .select({ id: profiles.id, fullName: profiles.fullName, email: profiles.email })
+            .from(profiles)
+            .where(inArray(profiles.id, [...profIds]))
+        : [],
+      fileIds.size
+        ? db
+            .select({ id: uploadedFiles.id, fileName: uploadedFiles.fileName })
+            .from(uploadedFiles)
+            .where(inArray(uploadedFiles.id, [...fileIds]))
+        : [],
+    ]);
+
+    const custNameMap = new Map(custRows.map((c) => [c.id, c.fullName]));
+    const profNameMap = new Map(profRows.map((p) => [p.id, p.fullName || p.email]));
+    const fileNameMap = new Map(fileRows.map((f) => [f.id, f.fileName]));
+
+    const today = todayISO();
+    const rows = groupMemberships.map((m) => {
+      const members = mcMap.get(m.id) ?? [];
+      const entries = monthPayments
+        .filter((p) => p.membershipId === m.id)
+        .map((p) => ({
+          id: p.id,
+          chitGroupId: p.chitGroupId,
+          chitGroupName: group.name,
+          auctionId: p.auctionId,
+          monthNumber: p.monthNumber,
+          membershipId: p.membershipId,
+          membershipNumber: m.membershipNumber,
+          paidByCustomerId: p.paidByCustomerId,
+          paidByCustomerName: custNameMap.get(p.paidByCustomerId) ?? 'Member',
+          amount: p.amount,
+          paymentDate: p.paymentDate,
+          paymentMethod: p.paymentMethod,
+          referenceNumber: p.referenceNumber,
+          remarks: p.remarks,
+          receiptFileId: p.receiptFileId,
+          receiptFileName: p.receiptFileId ? (fileNameMap.get(p.receiptFileId) ?? null) : null,
+          isOverpaymentApproved: p.isOverpaymentApproved,
+          excessHandling: p.excessHandling,
+          recordedByName: p.recordedBy ? (profNameMap.get(p.recordedBy) ?? null) : null,
+          createdAt: p.createdAt.toISOString(),
+          updatedAt: p.updatedAt.toISOString(),
+        }));
+
+      const summary = calculatePaymentSummary(
+        m.status === 'Withdrawn' ? '0' : expectedPerSlot,
+        entries.map((e) => e.amount),
+        auction.dueDate,
+        today,
+      );
+
+      return {
+        membershipId: m.id,
+        membershipNumber: m.membershipNumber,
+        membershipStatus: m.status,
+        isJoint: members.length === 2,
+        customers: members.map((c) => ({
+          customerId: c.customerId,
+          fullName: c.fullName,
+          phone: c.phone,
+          isActive: c.isActive,
+          slotPosition: c.slotPosition,
+        })),
+        expectedAmount: summary.expectedAmount,
+        totalPaid: summary.totalPaid,
+        remainingBalance: summary.remainingBalance,
+        excessAmount: summary.excessAmount,
+        status: summary.status,
+        lastPaymentDate: entries[0]?.paymentDate ?? null,
+        payments: entries,
+      };
+    });
+
+    const activeRows = rows.filter((r) => r.membershipStatus !== 'Withdrawn');
+    const summary = {
+      expectedPerSlot,
+      totalExpected: sumMoney(activeRows.map((r) => r.expectedAmount)),
+      totalCollected: sumMoney(rows.map((r) => r.totalPaid)),
+      totalRemaining: sumMoney(activeRows.map((r) => r.remainingBalance)),
+      paidSlots: activeRows.filter((r) => r.status === 'Paid').length,
+      partialSlots: activeRows.filter((r) => r.status === 'Partially Paid').length,
+      overdueSlots: activeRows.filter((r) => r.status === 'Overdue').length,
+      unpaidSlots: activeRows.filter((r) => r.status === 'Not Paid').length,
+      totalSlotsEnrolled: activeRows.length,
+      auctionStatus: auction.status,
+      dueDate: auction.dueDate,
+      scheduledDate: auction.scheduledDate,
+      auctionId: auction.id,
+      isSpecialMonth: auction.isSpecialMonth,
+    };
+
+    res.json({
+      chitGroupName: group.name,
+      monthNumber,
+      summary,
+      rows,
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load monthly collections.');
+  }
+});
+
+router.post('/payments', async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const chitGroupId = String(body.chitGroupId ?? '');
+    const auctionId = String(body.auctionId ?? '');
+    const membershipId = String(body.membershipId ?? '');
+    const paidByCustomerId = String(body.paidByCustomerId ?? '');
+    const amountRaw = String(body.amount ?? '').trim();
+    const paymentDate = String(body.paymentDate ?? '').trim();
+    const paymentMethod = String(body.paymentMethod ?? '');
+    const referenceNumber = String(body.referenceNumber ?? '').trim();
+    const remarks = String(body.remarks ?? '').trim();
+    const receiptFileId = body.receiptFileId ? String(body.receiptFileId) : null;
+    const confirmDuplicate = Boolean(body.confirmDuplicate);
+    const confirmOverpayment = Boolean(body.confirmOverpayment);
+    const excessHandling = String(body.excessHandling ?? '').trim();
+
+    if (
+      !isValidUuid(chitGroupId) ||
+      !isValidUuid(auctionId) ||
+      !isValidUuid(membershipId) ||
+      !isValidUuid(paidByCustomerId)
+    ) {
+      res.status(400).json({ error: 'Please select a valid chit group, month, membership, and payer.' });
+      return;
+    }
+
+    let amountDec: Decimal;
+    try {
+      amountDec = new Decimal(amountRaw).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    } catch {
+      res.status(400).json({ error: 'Please enter a valid payment amount.' });
+      return;
+    }
+    if (amountDec.lte(0)) {
+      res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) {
+      res.status(400).json({ error: 'Please provide a valid payment date.' });
+      return;
+    }
+    if (!['Cash', 'UPI', 'Bank Transfer', 'Other'].includes(paymentMethod)) {
+      res.status(400).json({ error: 'Please select a valid payment method.' });
+      return;
+    }
+    if (receiptFileId && !isValidUuid(receiptFileId)) {
+      res.status(400).json({ error: 'Invalid receipt file reference.' });
+      return;
+    }
+
+    const [group] = await db.select().from(chitGroups).where(eq(chitGroups.id, chitGroupId)).limit(1);
+    const [auction] = await db
+      .select()
+      .from(auctions)
+      .where(and(eq(auctions.id, auctionId), eq(auctions.chitGroupId, chitGroupId)))
+      .limit(1);
+    const [membership] = await db
+      .select()
+      .from(memberships)
+      .where(and(eq(memberships.id, membershipId), eq(memberships.chitGroupId, chitGroupId)))
+      .limit(1);
+    if (!group || !auction || !membership) {
+      res.status(404).json({ error: 'Chit group, auction month, or membership slot not found.' });
+      return;
+    }
+
+    // Verify payer belongs to this membership slot (individual or joint)
+    const [payerLink] = await db
+      .select({ fullName: customers.fullName })
+      .from(membershipCustomers)
+      .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+      .where(
+        and(
+          eq(membershipCustomers.membershipId, membershipId),
+          eq(membershipCustomers.customerId, paidByCustomerId),
+        ),
+      )
+      .limit(1);
+    if (!payerLink) {
+      res.status(400).json({ error: 'Selected payer does not belong to this membership slot.' });
+      return;
+    }
+
+    const existingPayments = await db
+      .select()
+      .from(paymentRecords)
+      .where(
+        and(eq(paymentRecords.auctionId, auctionId), eq(paymentRecords.membershipId, membershipId)),
+      );
+
+    // Duplicate guard
+    if (!confirmDuplicate) {
+      const dup = existingPayments.find(
+        (p) =>
+          p.paymentDate === paymentDate &&
+          new Decimal(p.amount).eq(amountDec) &&
+          p.paidByCustomerId === paidByCustomerId,
+      );
+      if (dup) {
+        res.status(409).json({
+          code: 'DUPLICATE_WARNING',
+          error: `A payment of ₹${amountDec.toFixed(2)} from ${payerLink.fullName} on ${paymentDate} is already recorded for this month. Confirm if this is a separate payment entry.`,
+        });
+        return;
+      }
+    }
+
+    // Overpayment guard
+    const expectedStr =
+      auction.status === 'Finalized' && auction.monthlyPayPerSlot
+        ? auction.monthlyPayPerSlot
+        : calculateAuction({
+            chitAmount: group.chitAmount,
+            totalSlots: group.totalSlots,
+            durationMonths: group.durationMonths,
+            monthNumber: auction.monthNumber,
+            ownerCommission: group.ownerCommission,
+          }).monthlyPayPerSlot;
+    const expectedDec = new Decimal(expectedStr);
+    const existingPaidDec = new Decimal(sumMoney(existingPayments.map((p) => p.amount)));
+    const projectedDec = existingPaidDec.plus(amountDec);
+    const isOverpayment = projectedDec.gt(expectedDec);
+
+    if (isOverpayment && !confirmOverpayment) {
+      res.status(409).json({
+        code: 'OVERPAYMENT_WARNING',
+        expectedAmount: expectedDec.toFixed(2),
+        existingPaid: existingPaidDec.toFixed(2),
+        newTotal: projectedDec.toFixed(2),
+        excessAmount: projectedDec.minus(expectedDec).toFixed(2),
+        error: `Recording ₹${amountDec.toFixed(2)} brings total paid to ₹${projectedDec.toFixed(2)}, exceeding the expected ₹${expectedDec.toFixed(2)} by ₹${projectedDec.minus(expectedDec).toFixed(2)}.`,
+      });
+      return;
+    }
+
+    if (isOverpayment && !excessHandling) {
+      res.status(400).json({ error: 'Please specify how the excess payment amount will be handled.' });
+      return;
+    }
+
+    const [created] = await db.transaction(async (tx) => {
+      if (receiptFileId) {
+        await tx
+          .update(uploadedFiles)
+          .set({ membershipId })
+          .where(eq(uploadedFiles.id, receiptFileId));
+      }
+
+      return tx
+        .insert(paymentRecords)
+        .values({
+          chitGroupId,
+          auctionId,
+          monthNumber: auction.monthNumber,
+          membershipId,
+          paidByCustomerId,
+          amount: amountDec.toFixed(2),
+          paymentDate,
+          paymentMethod,
+          referenceNumber,
+          remarks,
+          receiptFileId,
+          isOverpaymentApproved: isOverpayment,
+          excessHandling: isOverpayment ? excessHandling : '',
+          recordedBy: req.profile!.id,
+          updatedBy: req.profile!.id,
+        })
+        .returning();
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'RECORD_PAYMENT',
+      entityType: 'payment',
+      entityId: created.id,
+      summary: `Recorded ₹${created.amount} (${paymentMethod}) from ${payerLink.fullName} for "${group.name}" Month ${auction.monthNumber}, Member #${membership.membershipNumber}.`,
+      details: {
+        amount: created.amount,
+        paymentDate,
+        paymentMethod,
+        paidByCustomerName: payerLink.fullName,
+        isOverpayment,
+        excessHandling,
+      },
+    });
+
+    res.status(201).json({ payment: created });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to record payment entry.');
+  }
+});
+
+router.put('/payments/:id', async (req: AuthRequest, res) => {
+  try {
+    const paymentId = String(req.params['id'] ?? '');
+    if (!isValidUuid(paymentId)) {
+      res.status(400).json({ error: 'Invalid payment record reference.' });
+      return;
+    }
+
+    const [existing] = await db
+      .select()
+      .from(paymentRecords)
+      .where(eq(paymentRecords.id, paymentId))
+      .limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Payment record not found.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const paidByCustomerId = body.paidByCustomerId
+      ? String(body.paidByCustomerId)
+      : existing.paidByCustomerId;
+    const amountDec =
+      body.amount !== undefined
+        ? new Decimal(String(body.amount)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+        : new Decimal(existing.amount);
+    const paymentDate = body.paymentDate ? String(body.paymentDate) : existing.paymentDate;
+    const paymentMethod = body.paymentMethod ? String(body.paymentMethod) : existing.paymentMethod;
+    const referenceNumber =
+      body.referenceNumber !== undefined
+        ? String(body.referenceNumber).trim()
+        : existing.referenceNumber;
+    const remarks = body.remarks !== undefined ? String(body.remarks).trim() : existing.remarks;
+    const receiptFileId =
+      body.receiptFileId !== undefined
+        ? body.receiptFileId
+          ? String(body.receiptFileId)
+          : null
+        : existing.receiptFileId;
+    const confirmOverpayment = Boolean(body.confirmOverpayment);
+    const excessHandling =
+      body.excessHandling !== undefined
+        ? String(body.excessHandling).trim()
+        : existing.excessHandling;
+
+    if (amountDec.lte(0)) {
+      res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+      return;
+    }
+
+    const [payerLink] = await db
+      .select({ fullName: customers.fullName })
+      .from(membershipCustomers)
+      .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+      .where(
+        and(
+          eq(membershipCustomers.membershipId, existing.membershipId),
+          eq(membershipCustomers.customerId, paidByCustomerId),
+        ),
+      )
+      .limit(1);
+    if (!payerLink) {
+      res.status(400).json({ error: 'Selected payer does not belong to this membership slot.' });
+      return;
+    }
+
+    const [group] = await db
+      .select()
+      .from(chitGroups)
+      .where(eq(chitGroups.id, existing.chitGroupId))
+      .limit(1);
+    const [auction] = await db
+      .select()
+      .from(auctions)
+      .where(eq(auctions.id, existing.auctionId))
+      .limit(1);
+    const siblingPayments = await db
+      .select()
+      .from(paymentRecords)
+      .where(
+        and(
+          eq(paymentRecords.auctionId, existing.auctionId),
+          eq(paymentRecords.membershipId, existing.membershipId),
+          sql`${paymentRecords.id} != ${paymentId}`,
+        ),
+      );
+
+    let isOverpayment = false;
+    if (group && auction) {
+      const expectedStr =
+        auction.status === 'Finalized' && auction.monthlyPayPerSlot
+          ? auction.monthlyPayPerSlot
+          : calculateAuction({
+              chitAmount: group.chitAmount,
+              totalSlots: group.totalSlots,
+              durationMonths: group.durationMonths,
+              monthNumber: auction.monthNumber,
+              ownerCommission: group.ownerCommission,
+            }).monthlyPayPerSlot;
+      const expectedDec = new Decimal(expectedStr);
+      const otherPaidDec = new Decimal(sumMoney(siblingPayments.map((p) => p.amount)));
+      const projected = otherPaidDec.plus(amountDec);
+      isOverpayment = projected.gt(expectedDec);
+      if (isOverpayment && !confirmOverpayment) {
+        res.status(409).json({
+          code: 'OVERPAYMENT_WARNING',
+          expectedAmount: expectedDec.toFixed(2),
+          existingPaid: otherPaidDec.toFixed(2),
+          newTotal: projected.toFixed(2),
+          excessAmount: projected.minus(expectedDec).toFixed(2),
+          error: `Updated amount brings total paid to ₹${projected.toFixed(2)}, exceeding ₹${expectedDec.toFixed(2)}.`,
+        });
+        return;
+      }
+    }
+
+    const [updated] = await db.transaction(async (tx) => {
+      if (receiptFileId) {
+        await tx
+          .update(uploadedFiles)
+          .set({ membershipId: existing.membershipId })
+          .where(eq(uploadedFiles.id, receiptFileId));
+      }
+      return tx
+        .update(paymentRecords)
+        .set({
+          paidByCustomerId,
+          amount: amountDec.toFixed(2),
+          paymentDate,
+          paymentMethod,
+          referenceNumber,
+          remarks,
+          receiptFileId,
+          isOverpaymentApproved: isOverpayment,
+          excessHandling: isOverpayment ? excessHandling : '',
+          updatedBy: req.profile!.id,
+          updatedAt: new Date(),
+        })
+        .where(eq(paymentRecords.id, paymentId))
+        .returning();
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_PAYMENT',
+      entityType: 'payment',
+      entityId: updated.id,
+      summary: `Edited payment for "${group?.name ?? 'Chit'}" Month ${existing.monthNumber}: ₹${existing.amount} → ₹${updated.amount} (${payerLink.fullName}).`,
+      details: { previousAmount: existing.amount, newAmount: updated.amount },
+    });
+
+    res.json({ payment: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update payment record.');
+  }
+});
+
+// ---------- WINNER PAYOUTS ----------
+router.get('/payouts', async (req: AuthRequest, res) => {
+  try {
+    const chitGroupId = String(req.query['chitGroupId'] ?? '').trim();
+
+    const [allGroups, finalizedAuctions, allMemberships, allPayouts, allCusts, allProfs, allFiles] =
+      await Promise.all([
+        db.select().from(chitGroups),
+        db
+          .select()
+          .from(auctions)
+          .where(eq(auctions.status, 'Finalized'))
+          .orderBy(desc(auctions.actualAuctionDate), desc(auctions.monthNumber)),
+        db.select({ id: memberships.id, membershipNumber: memberships.membershipNumber }).from(memberships),
+        db
+          .select()
+          .from(payoutRecords)
+          .orderBy(desc(payoutRecords.payoutDate), desc(payoutRecords.createdAt)),
+        db.select({ id: customers.id, fullName: customers.fullName }).from(customers),
+        db.select({ id: profiles.id, fullName: profiles.fullName, email: profiles.email }).from(profiles),
+        db
+          .select({ id: uploadedFiles.id, fileName: uploadedFiles.fileName })
+          .from(uploadedFiles)
+          .where(eq(uploadedFiles.category, 'payout_proof')),
+      ]);
+
+    const groupMap = new Map(allGroups.map((g) => [g.id, g]));
+    const mNumMap = new Map(allMemberships.map((m) => [m.id, m.membershipNumber]));
+    const custMap = new Map(allCusts.map((c) => [c.id, c.fullName]));
+    const profMap = new Map(allProfs.map((p) => [p.id, p.fullName || p.email]));
+    const fileMap = new Map(allFiles.map((f) => [f.id, f.fileName]));
+
+    const relevantAuctions = finalizedAuctions.filter((a) => {
+      if (!a.winningMembershipId) return false;
+      if (chitGroupId && a.chitGroupId !== chitGroupId) return false;
+      return groupMap.has(a.chitGroupId);
+    });
+
+    const mcMap = await getMembershipCustomersMap(
+      relevantAuctions.map((a) => a.winningMembershipId!),
+    );
+
+    const rows = relevantAuctions.map((a) => {
+      const g = groupMap.get(a.chitGroupId)!;
+      const winCustomers = (mcMap.get(a.winningMembershipId!) ?? []).map((c) => ({
+        customerId: c.customerId,
+        fullName: c.fullName,
+        phone: c.phone,
+      }));
+      const entries = allPayouts
+        .filter((po) => po.auctionId === a.id)
+        .map((po) => ({
+          id: po.id,
+          chitGroupId: po.chitGroupId,
+          chitGroupName: g.name,
+          auctionId: po.auctionId,
+          monthNumber: a.monthNumber,
+          membershipId: po.membershipId,
+          membershipNumber: mNumMap.get(po.membershipId) ?? 0,
+          paidToCustomerId: po.paidToCustomerId,
+          paidToCustomerName: po.paidToCustomerId ? (custMap.get(po.paidToCustomerId) ?? null) : null,
+          amount: po.amount,
+          payoutDate: po.payoutDate,
+          paymentMethod: po.paymentMethod,
+          referenceNumber: po.referenceNumber,
+          remarks: po.remarks,
+          proofFileId: po.proofFileId,
+          proofFileName: po.proofFileId ? (fileMap.get(po.proofFileId) ?? null) : null,
+          recordedByName: po.recordedBy ? (profMap.get(po.recordedBy) ?? null) : null,
+          createdAt: po.createdAt.toISOString(),
+        }));
+
+      const summary = calculatePayoutSummary(
+        a.cashInHand ?? '0',
+        entries.map((e) => e.amount),
+      );
+
+      return {
+        auctionId: a.id,
+        chitGroupId: g.id,
+        chitGroupName: g.name,
+        monthNumber: a.monthNumber,
+        auctionDate: a.actualAuctionDate ?? a.scheduledDate,
+        membershipId: a.winningMembershipId!,
+        membershipNumber: mNumMap.get(a.winningMembershipId!) ?? 0,
+        winnerNames:
+          a.winningCustomersSnapshot ||
+          winCustomers.map((c) => c.fullName).join(' & ') ||
+          'Winner',
+        winnerCustomers: winCustomers,
+        cashInHand: summary.cashInHand,
+        totalPaid: summary.totalPaid,
+        remainingBalance: summary.remainingBalance,
+        excessAmount: summary.excessAmount,
+        status: summary.status,
+        payouts: entries,
+      };
+    });
+
+    res.json({ payouts: rows });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load winner payouts.');
+  }
+});
+
+router.post('/payouts', async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const auctionId = String(body.auctionId ?? '');
+    const paidToCustomerId = body.paidToCustomerId ? String(body.paidToCustomerId) : null;
+    const amountRaw = String(body.amount ?? '').trim();
+    const payoutDate = String(body.payoutDate ?? '').trim();
+    const paymentMethod = String(body.paymentMethod ?? 'Bank Transfer');
+    const referenceNumber = String(body.referenceNumber ?? '').trim();
+    const remarks = String(body.remarks ?? '').trim();
+    const proofFileId = body.proofFileId ? String(body.proofFileId) : null;
+    const confirmOverpayment = Boolean(body.confirmOverpayment);
+
+    if (!isValidUuid(auctionId)) {
+      res.status(400).json({ error: 'Invalid auction reference.' });
+      return;
+    }
+
+    let amountDec: Decimal;
+    try {
+      amountDec = new Decimal(amountRaw).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    } catch {
+      res.status(400).json({ error: 'Enter a valid payout amount.' });
+      return;
+    }
+    if (amountDec.lte(0)) {
+      res.status(400).json({ error: 'Payout amount must be greater than zero.' });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(payoutDate)) {
+      res.status(400).json({ error: 'Provide a valid payout date.' });
+      return;
+    }
+    if (!['Cash', 'UPI', 'Bank Transfer', 'Other'].includes(paymentMethod)) {
+      res.status(400).json({ error: 'Select a valid payout method.' });
+      return;
+    }
+
+    const [auction] = await db.select().from(auctions).where(eq(auctions.id, auctionId)).limit(1);
+    if (!auction || auction.status !== 'Finalized' || !auction.winningMembershipId) {
+      res.status(404).json({ error: 'Finalized winning auction not found.' });
+      return;
+    }
+    const [group] = await db
+      .select()
+      .from(chitGroups)
+      .where(eq(chitGroups.id, auction.chitGroupId))
+      .limit(1);
+
+    const existingPayouts = await db
+      .select()
+      .from(payoutRecords)
+      .where(eq(payoutRecords.auctionId, auctionId));
+    const existingTotal = new Decimal(sumMoney(existingPayouts.map((p) => p.amount)));
+    const targetDec = new Decimal(auction.cashInHand ?? '0');
+    const projected = existingTotal.plus(amountDec);
+
+    if (projected.gt(targetDec) && !confirmOverpayment) {
+      res.status(409).json({
+        code: 'OVERPAYMENT_WARNING',
+        error: `This payout brings total disbursed to ₹${projected.toFixed(2)}, exceeding the calculated Cash in Hand of ₹${targetDec.toFixed(2)}. Confirm to proceed.`,
+      });
+      return;
+    }
+
+    const [created] = await db.transaction(async (tx) => {
+      if (proofFileId && isValidUuid(proofFileId)) {
+        await tx
+          .update(uploadedFiles)
+          .set({ membershipId: auction.winningMembershipId })
+          .where(eq(uploadedFiles.id, proofFileId));
+      }
+      return tx
+        .insert(payoutRecords)
+        .values({
+          chitGroupId: auction.chitGroupId,
+          auctionId,
+          membershipId: auction.winningMembershipId!,
+          paidToCustomerId: paidToCustomerId && isValidUuid(paidToCustomerId) ? paidToCustomerId : null,
+          amount: amountDec.toFixed(2),
+          payoutDate,
+          paymentMethod,
+          referenceNumber,
+          remarks,
+          proofFileId: proofFileId && isValidUuid(proofFileId) ? proofFileId : null,
+          recordedBy: req.profile!.id,
+        })
+        .returning();
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'RECORD_PAYOUT',
+      entityType: 'payout',
+      entityId: created.id,
+      summary: `Recorded winner payout of ₹${created.amount} (${paymentMethod}) for "${group?.name ?? 'Chit'}" Month ${auction.monthNumber} (${auction.winningCustomersSnapshot ?? 'Winner'}).`,
+    });
+
+    res.status(201).json({ payout: created });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to record winner payout.');
+  }
+});
+
+// ---------- SECURE FILE UPLOADS (ADMIN ONLY) ----------
+router.post('/uploads', (req, res, next) => {
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err) {
+      const msg = err instanceof Error ? err.message : 'File upload rejected.';
+      res.status(400).json({ error: msg });
+      return;
+    }
+    next();
+  });
+}, async (req: AuthRequest, res) => {
+  try {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'No file uploaded.' });
+      return;
+    }
+    const category = String((req.body as { category?: string }).category ?? 'payment_receipt');
+    if (!['logo', 'payment_receipt', 'payout_proof'].includes(category)) {
+      res.status(400).json({ error: 'Invalid document category.' });
+      return;
+    }
+    const membershipIdRaw = String((req.body as { membershipId?: string }).membershipId ?? '').trim();
+    const membershipId = membershipIdRaw && isValidUuid(membershipIdRaw) ? membershipIdRaw : null;
+
+    if (category === 'logo' && !file.mimetype.startsWith('image/')) {
+      res.status(400).json({ error: 'Business logo must be a PNG, JPG, or WebP image.' });
+      return;
+    }
+
+    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+    const [saved] = await db
+      .insert(uploadedFiles)
+      .values({
+        category,
+        fileName: safeName || 'document',
+        mimeType: file.mimetype,
+        sizeBytes: file.size,
+        dataBase64: file.buffer.toString('base64'),
+        membershipId,
+        uploadedBy: req.profile!.id,
+      })
+      .returning({
+        id: uploadedFiles.id,
+        fileName: uploadedFiles.fileName,
+        mimeType: uploadedFiles.mimeType,
+        sizeBytes: uploadedFiles.sizeBytes,
+      });
+
+    res.status(201).json({
+      file: {
+        ...saved,
+        url: `/api/files/${saved.id}`,
+      },
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to upload file.');
+  }
+});
+
+// ---------- SETTINGS & ADMIN MANAGEMENT ----------
+router.get('/settings', async (_req: AuthRequest, res) => {
+  try {
+    const [settings, adminProfiles, invitations, logs] = await Promise.all([
+      getOrCreateBusinessSettings(),
+      db
+        .select()
+        .from(profiles)
+        .where(inArray(profiles.role, ['owner', 'admin']))
+        .orderBy(asc(profiles.role), asc(profiles.email)),
+      db
+        .select()
+        .from(adminInvitations)
+        .where(eq(adminInvitations.isActive, true))
+        .orderBy(desc(adminInvitations.createdAt)),
+      db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(50),
+    ]);
+
+    const activeEmails = new Set(adminProfiles.map((p) => p.email.toLowerCase()));
+    const admins = [
+      ...adminProfiles.map((p) => ({
+        id: p.id,
+        email: p.email,
+        fullName: p.fullName || p.email,
+        role: p.role as 'owner' | 'admin',
+        status: p.status,
+        type: 'account' as const,
+        createdAt: p.createdAt.toISOString(),
+      })),
+      ...invitations
+        .filter((inv) => !activeEmails.has(inv.email.toLowerCase()))
+        .map((inv) => ({
+          id: inv.id,
+          email: inv.email,
+          fullName: inv.fullName || inv.email,
+          role: inv.role as 'owner' | 'admin',
+          status: 'pending' as const,
+          type: 'invitation' as const,
+          createdAt: inv.createdAt.toISOString(),
+        })),
+    ];
+
+    res.json({
+      settings,
+      admins,
+      auditLogs: logs.map((l) => ({
+        id: l.id,
+        actorName: l.actorName,
+        action: l.action,
+        entityType: l.entityType,
+        summary: l.summary,
+        createdAt: l.createdAt.toISOString(),
+      })),
+    });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to load settings.');
+  }
+});
+
+router.put('/settings', async (req: AuthRequest, res) => {
+  try {
+    const current = await getOrCreateBusinessSettings();
+    const body = req.body as Record<string, unknown>;
+    const businessName =
+      body.businessName !== undefined ? String(body.businessName).trim() : current.businessName;
+    const tagline = body.tagline !== undefined ? String(body.tagline).trim() : current.tagline;
+    const address = body.address !== undefined ? String(body.address).trim() : current.address;
+    const contactNumber =
+      body.contactNumber !== undefined ? String(body.contactNumber).trim() : current.contactNumber;
+    const email = body.email !== undefined ? String(body.email).trim() : current.email;
+    const logoFileId =
+      body.logoFileId !== undefined
+        ? body.logoFileId && isValidUuid(String(body.logoFileId))
+          ? String(body.logoFileId)
+          : null
+        : current.logoFileId;
+    const defaultOwnerCommission =
+      body.defaultOwnerCommission !== undefined
+        ? new Decimal(String(body.defaultOwnerCommission)).toFixed(2)
+        : current.defaultOwnerCommission;
+
+    if (!businessName) {
+      res.status(400).json({ error: 'Business name is required.' });
+      return;
+    }
+    if (new Decimal(defaultOwnerCommission).lt(0)) {
+      res.status(400).json({ error: 'Default owner commission cannot be negative.' });
+      return;
+    }
+
+    // Global interest rate is fixed at 1.40% and cannot be overwritten through normal settings.
+    const [updated] = await db
+      .update(businessSettings)
+      .set({
+        businessName,
+        tagline,
+        logoFileId,
+        address,
+        contactNumber,
+        email,
+        currency: 'INR',
+        interestRate: GLOBAL_INTEREST_RATE_STR,
+        defaultOwnerCommission,
+        updatedAt: new Date(),
+      })
+      .where(eq(businessSettings.id, current.id))
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_SETTINGS',
+      entityType: 'settings',
+      entityId: updated.id,
+      summary: `Updated business settings (default commission: ₹${updated.defaultOwnerCommission}).`,
+    });
+
+    res.json({ settings: await getOrCreateBusinessSettings() });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to save settings.');
+  }
+});
+
+router.post('/settings/admins', requireOwner, async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as { email?: string; fullName?: string; role?: string };
+    const email = String(body.email ?? '').trim().toLowerCase();
+    const fullName = String(body.fullName ?? '').trim();
+    const role = body.role === 'owner' ? 'owner' : 'admin';
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+
+    // Check if user already has a profile
+    const [existingProfile] = await db
+      .select()
+      .from(profiles)
+      .where(sql`lower(${profiles.email}) = ${email}`)
+      .limit(1);
+
+    if (existingProfile) {
+      const [updated] = await db
+        .update(profiles)
+        .set({
+          role,
+          status: 'active',
+          fullName: fullName || existingProfile.fullName,
+          updatedAt: new Date(),
+        })
+        .where(eq(profiles.id, existingProfile.id))
+        .returning();
+
+      await recordAuditLog({
+        actor: req.profile,
+        action: 'GRANT_ADMIN_ROLE',
+        entityType: 'profile',
+        entityId: updated.id,
+        summary: `Assigned ${role} role to existing account ${email}.`,
+      });
+      res.status(201).json({ ok: true });
+      return;
+    }
+
+    const [invitation] = await db
+      .insert(adminInvitations)
+      .values({
+        email,
+        fullName,
+        role,
+        invitedByProfileId: req.profile!.id,
+      })
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'INVITE_ADMIN',
+      entityType: 'admin_invitation',
+      entityId: invitation.id,
+      summary: `Authorized ${email} as ${role}. Access activates on Google sign-in.`,
+    });
+
+    res.status(201).json({ invitation });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to authorize admin account.');
+  }
+});
+
+router.put('/settings/admins/:id', requireOwner, async (req: AuthRequest, res) => {
+  try {
+    const id = String(req.params['id'] ?? '');
+    if (!isValidUuid(id)) {
+      res.status(400).json({ error: 'Invalid admin account reference.' });
+      return;
+    }
+    const [target] = await db.select().from(profiles).where(eq(profiles.id, id)).limit(1);
+    if (!target || (target.role !== 'owner' && target.role !== 'admin')) {
+      res.status(404).json({ error: 'Admin account not found.' });
+      return;
+    }
+
+    const body = req.body as { role?: 'owner' | 'admin'; status?: 'active' | 'suspended' };
+    const nextRole = body.role === 'owner' || body.role === 'admin' ? body.role : target.role;
+    const nextStatus =
+      body.status === 'active' || body.status === 'suspended' ? body.status : target.status;
+
+    if (target.role === 'owner' && (nextRole !== 'owner' || nextStatus !== 'active')) {
+      const owners = await db
+        .select({ id: profiles.id })
+        .from(profiles)
+        .where(and(eq(profiles.role, 'owner'), eq(profiles.status, 'active')));
+      if (owners.length <= 1) {
+        res.status(409).json({ error: 'At least one active Owner account must remain.' });
+        return;
+      }
+    }
+
+    const [updated] = await db
+      .update(profiles)
+      .set({ role: nextRole, status: nextStatus, updatedAt: new Date() })
+      .where(eq(profiles.id, id))
+      .returning();
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'UPDATE_ADMIN_ACCOUNT',
+      entityType: 'profile',
+      entityId: updated.id,
+      summary: `Updated admin ${updated.email} (role: ${updated.role}, status: ${updated.status}).`,
+    });
+
+    res.json({ profile: updated });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to update admin account.');
+  }
+});
+
+router.delete('/settings/invitations/:id', requireOwner, async (req: AuthRequest, res) => {
+  try {
+    const id = String(req.params['id'] ?? '');
+    if (!isValidUuid(id)) {
+      res.status(400).json({ error: 'Invalid invitation reference.' });
+      return;
+    }
+    const [deleted] = await db
+      .delete(adminInvitations)
+      .where(eq(adminInvitations.id, id))
+      .returning();
+    if (!deleted) {
+      res.status(404).json({ error: 'Invitation not found.' });
+      return;
+    }
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'REVOKE_ADMIN_INVITATION',
+      entityType: 'admin_invitation',
+      entityId: id,
+      summary: `Revoked pending admin invitation for ${deleted.email}.`,
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    handleDbError(res, error, 'Unable to revoke invitation.');
+  }
+});
+
+export default router;
