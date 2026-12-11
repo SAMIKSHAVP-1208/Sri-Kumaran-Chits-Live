@@ -6,6 +6,7 @@ import { formatDate, formatINR, getStatusTextClass } from '../../utils/formatter
 interface CustomerAuction {
   id: string;
   chitGroupName: string;
+  chitType?: 'auction' | 'fixed';
   monthNumber: number;
   scheduledDate: string;
   actualAuctionDate: string | null;
@@ -51,7 +52,7 @@ export function CustomerAuctionsPage() {
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Auction History</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Auction &amp; Payout History</h2>
           <p className="text-xs text-slate-500 mt-0.5">
             Schedule and finalized calculation details for chit groups you participate in.
           </p>
@@ -85,22 +86,29 @@ export function CustomerAuctionsPage() {
                 <th className="py-3 px-6">Chit Name</th>
                 <th className="py-3 px-4">Month</th>
                 <th className="py-3 px-4">Date</th>
-                <th className="py-3 px-4">Winning Membership</th>
+                <th className="py-3 px-4">Recipient / Winning Slot</th>
                 <th className="py-3 px-4 text-right">Discount</th>
                 <th className="py-3 px-4 text-right">Monthly Pay</th>
-                <th className="py-3 px-4 text-right">Cash in Hand</th>
+                <th className="py-3 px-4 text-right">Payout Amount</th>
                 <th className="py-3 px-6">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.map((a) => (
+              {filtered.map((a) => {
+                const isFixed = a.chitType === 'fixed';
+                return (
                 <tr key={a.id} className={a.isMyWin ? 'bg-blue-50/40' : undefined}>
                   <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
                     {a.chitGroupName}
+                    {isFixed && (
+                      <span className="ml-2 text-xs font-normal text-slate-500 border border-slate-200 rounded px-1.5 py-0.5">
+                        Fixed
+                      </span>
+                    )}
                   </td>
                   <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                     Month {a.monthNumber}
-                    {a.isSpecialMonth && (
+                    {!isFixed && a.isSpecialMonth && (
                       <span className="text-xs text-gold-600 ml-1.5">· Special</span>
                     )}
                   </td>
@@ -115,7 +123,7 @@ export function CustomerAuctionsPage() {
                     {a.resultLabel}
                   </td>
                   <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                    {formatINR(a.discountAmount)}
+                    {isFixed ? '—' : formatINR(a.discountAmount)}
                   </td>
                   <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
                     {formatINR(a.monthlyPayPerSlot)}
@@ -127,7 +135,8 @@ export function CustomerAuctionsPage() {
                     {a.status}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

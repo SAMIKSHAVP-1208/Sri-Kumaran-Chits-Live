@@ -15,6 +15,8 @@ import {
 import { requireActiveCustomer, requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import {
   calculateAuction,
+  calculateMemberRemaining,
+  calculateMemberShare,
   calculatePaymentSummary,
   calculatePayoutSummary,
   sumMoney,
@@ -122,70 +124,197 @@ router.get('/dashboard', async (req: AuthRequest, res) => {
     const data = await loadScopedCustomerData(customerId);
     const today = todayISO();
 
+    const isJointByMembership = new Map<string, boolean>();
+    for (const m of data.myMemberships) {
+      const members = data.mcMap.get(m.id) ?? [];
+      isJointByMembership.set(m.id, members.length === 2);
+    }
+    const hasJointMembership = [...isJointByMembership.values()].some(Boolean);
+
     const activeChits = data.myMemberships.filter((m) => {
       const g = data.groupMap.get(m.chitGroupId);
       return m.status === 'Active' && g && !g.isArchived && g.status !== 'Closed';
     }).length;
 
-    const upcomingAuctions = data.groupAuctions.filter((a) => {
+    const upcomingAuctionsRaw = data.groupAuctions.filter((a) => {
       const g = data.groupMap.get(a.chitGroupId);
       return a.status === 'Scheduled' && g && !g.isArchived && g.status !== 'Closed';
     });
 
     let totalMonthlyDues = new Decimal(0);
+    let totalAmountPaidDec = new Decimal(0);
     let outstandingBalance = new Decimal(0);
 
     for (const m of data.myMemberships) {
+      const isJoint = isJointByMembership.get(m.id) ?? false;
+      const membershipPayments = data.myPayments.filter((p) => p.membershipId === m.id);
+      const myMembershipPayments = isJoint
+        ? membershipPayments.filter((p) => p.paidByCustomerId === customerId)
+        : membershipPayments;
+      totalAmountPaidDec = totalAmountPaidDec.plus(sumMoney(myMembershipPayments.map((p) => p.amount)));
+
       if (m.status === 'Withdrawn') continue;
       const gFinalized = data.groupAuctions.filter(
         (a) => a.chitGroupId === m.chitGroupId && a.status === 'Finalized',
       );
       for (const a of gFinalized) {
-        const expected = new Decimal(a.monthlyPayPerSlot ?? '0');
-        totalMonthlyDues = totalMonthlyDues.plus(expected);
-        const paid = data.myPayments
-          .filter((p) => p.auctionId === a.id && p.membershipId === m.id)
+        const slotExpected = new Decimal(a.monthlyPayPerSlot ?? '0');
+        const myExpected = calculateMemberShare(slotExpected, isJoint);
+        totalMonthlyDues = totalMonthlyDues.plus(myExpected);
+
+        const slotPaid = membershipPayments
+          .filter((p) => p.auctionId === a.id)
           .map((p) => p.amount);
-        const summary = calculatePaymentSummary(expected, paid, a.dueDate, today);
-        outstandingBalance = outstandingBalance.plus(summary.remainingBalance);
+        const myPaid = myMembershipPayments
+          .filter((p) => p.auctionId === a.id)
+          .map((p) => p.amount);
+
+        const slotSummary = calculatePaymentSummary(slotExpected, slotPaid, a.dueDate, today);
+        const myRemaining = calculateMemberRemaining(
+          myExpected,
+          sumMoney(myPaid),
+          slotSummary.remainingBalance,
+        );
+        outstandingBalance = outstandingBalance.plus(myRemaining);
       }
     }
 
-    const totalAmountPaid = sumMoney(data.myPayments.map((p) => p.amount));
+    const mySlots = data.myMemberships.map((m) => {
+      const g = data.groupMap.get(m.chitGroupId)!;
+      const members = data.mcMap.get(m.id) ?? [];
+      const isJoint = members.length === 2;
+      const coMember =
+        members.find((c: { customerId: string }) => c.customerId !== customerId) ?? null;
+
+      const gAuctions = data.groupAuctions.filter((a) => a.chitGroupId === m.chitGroupId);
+      const latestFinalized = [...gAuctions]
+        .filter((a) => a.status === 'Finalized')
+        .sort((a, b) => b.monthNumber - a.monthNumber)[0];
+      const nextScheduled = [...gAuctions]
+        .filter((a) => a.status === 'Scheduled')
+        .sort((a, b) => a.monthNumber - b.monthNumber)[0];
+      const refAuction = latestFinalized ?? nextScheduled ?? null;
+
+      let currentSlotMonthlyPay: string | null = null;
+      let currentMonthNumber: number | null = null;
+      let isEstimatedMonthlyPay = false;
+      if (refAuction) {
+        currentMonthNumber = refAuction.monthNumber;
+        if (refAuction.status === 'Finalized' && refAuction.monthlyPayPerSlot) {
+          currentSlotMonthlyPay = refAuction.monthlyPayPerSlot;
+        } else {
+          currentSlotMonthlyPay = calculateAuction({
+            chitAmount: g.chitAmount,
+            totalSlots: g.totalSlots,
+            durationMonths: g.durationMonths,
+            monthNumber: refAuction.monthNumber,
+            ownerCommission: g.ownerCommission,
+            chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
+          }).monthlyPayPerSlot;
+          isEstimatedMonthlyPay = g.chitType !== 'fixed';
+        }
+      }
+
+      const winningAuction =
+        gAuctions.find((a) => a.status === 'Finalized' && a.winningMembershipId === m.id) ?? null;
+      const wonSlotCashInHand = winningAuction?.cashInHand ?? null;
+
+      return {
+        id: m.id,
+        chitGroupName: g.name,
+        chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
+        chitAmount: g.chitAmount,
+        durationMonths: g.durationMonths,
+        totalSlots: g.totalSlots,
+        chitStatus: g.status,
+        membershipNumber: m.membershipNumber,
+        membershipStatus: m.status,
+        isJoint,
+        coMemberName: coMember?.fullName ?? null,
+        currentMonthNumber,
+        isEstimatedMonthlyPay,
+        currentSlotMonthlyPay,
+        myMonthlyShare: currentSlotMonthlyPay
+          ? calculateMemberShare(currentSlotMonthlyPay, isJoint)
+          : null,
+        wonMonthNumber: winningAuction?.monthNumber ?? null,
+        wonSlotCashInHand,
+        myPayoutShare: wonSlotCashInHand ? calculateMemberShare(wonSlotCashInHand, isJoint) : null,
+      };
+    });
+
+    const upcomingAuctionRows: Array<{
+      key: string;
+      id: string;
+      chitGroupName: string;
+      chitType: 'auction' | 'fixed';
+      membershipNumber: number;
+      isJoint: boolean;
+      monthNumber: number;
+      scheduledDate: string;
+      dueDate: string;
+      isSpecialMonth: boolean;
+      monthlyPayPerSlot: string;
+      myMonthlyShare: string;
+      cashInHand: string;
+      myPayoutShare: string;
+    }> = [];
+
+    for (const a of upcomingAuctionsRaw) {
+      const g = data.groupMap.get(a.chitGroupId)!;
+      const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
+      const preview = calculateAuction({
+        chitAmount: g.chitAmount,
+        totalSlots: g.totalSlots,
+        durationMonths: g.durationMonths,
+        monthNumber: a.monthNumber,
+        ownerCommission: g.ownerCommission,
+        chitType,
+      });
+      const groupMySlots = data.myMemberships.filter(
+        (m) => m.chitGroupId === a.chitGroupId && m.status !== 'Withdrawn',
+      );
+      for (const m of groupMySlots) {
+        const isJoint = isJointByMembership.get(m.id) ?? false;
+        upcomingAuctionRows.push({
+          key: `${a.id}:${m.id}`,
+          id: a.id,
+          chitGroupName: g.name,
+          chitType,
+          membershipNumber: m.membershipNumber,
+          isJoint,
+          monthNumber: a.monthNumber,
+          scheduledDate: a.scheduledDate,
+          dueDate: a.dueDate,
+          isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
+          monthlyPayPerSlot: preview.monthlyPayPerSlot,
+          myMonthlyShare: calculateMemberShare(preview.monthlyPayPerSlot, isJoint),
+          cashInHand: preview.cashInHand,
+          myPayoutShare: calculateMemberShare(preview.cashInHand, isJoint),
+        });
+      }
+      if (upcomingAuctionRows.length >= 6) break;
+    }
+
     const mNumMap = new Map(data.myMemberships.map((m) => [m.id, m.membershipNumber]));
 
     res.json({
       summary: {
         activeChits,
-        upcomingAuctions: upcomingAuctions.length,
+        upcomingAuctions: upcomingAuctionsRaw.length,
         totalMonthlyDues: totalMonthlyDues.toFixed(2),
-        totalAmountPaid,
+        totalAmountPaid: totalAmountPaidDec.toFixed(2),
         outstandingBalance: outstandingBalance.toFixed(2),
+        hasJointMembership,
       },
-      upcomingAuctions: upcomingAuctions.slice(0, 5).map((a) => {
-        const g = data.groupMap.get(a.chitGroupId)!;
-        const preview = calculateAuction({
-          chitAmount: g.chitAmount,
-          totalSlots: g.totalSlots,
-          durationMonths: g.durationMonths,
-          monthNumber: a.monthNumber,
-          ownerCommission: g.ownerCommission,
-        });
-        return {
-          id: a.id,
-          chitGroupName: g.name,
-          monthNumber: a.monthNumber,
-          scheduledDate: a.scheduledDate,
-          dueDate: a.dueDate,
-          isSpecialMonth: a.isSpecialMonth,
-          monthlyPayPerSlot: preview.monthlyPayPerSlot,
-        };
-      }),
+      mySlots,
+      upcomingAuctions: upcomingAuctionRows.slice(0, 6),
       recentPayments: data.myPayments.slice(0, 8).map((p) => ({
         id: p.id,
         chitGroupName: data.groupMap.get(p.chitGroupId)?.name ?? 'Chit',
         monthNumber: p.monthNumber,
         membershipNumber: mNumMap.get(p.membershipId) ?? 0,
+        isJoint: isJointByMembership.get(p.membershipId) ?? false,
         paidByCustomerName: data.custNameMap.get(p.paidByCustomerId) ?? 'Member',
         amount: p.amount,
         paymentDate: p.paymentDate,
@@ -208,10 +337,35 @@ router.get('/chits', async (req: AuthRequest, res) => {
     const chits = data.myMemberships.map((m) => {
       const g = data.groupMap.get(m.chitGroupId)!;
       const members = data.mcMap.get(m.id) ?? [];
+      const isJoint = members.length === 2;
       const coMember = members.find((c: { customerId: string }) => c.customerId !== customerId) ?? null;
+      const gAuctions = data.groupAuctions.filter((a) => a.chitGroupId === m.chitGroupId);
+      const latestFinalized = [...gAuctions]
+        .filter((a) => a.status === 'Finalized')
+        .sort((a, b) => b.monthNumber - a.monthNumber)[0];
+      const nextScheduled = [...gAuctions]
+        .filter((a) => a.status === 'Scheduled')
+        .sort((a, b) => a.monthNumber - b.monthNumber)[0];
+      const refAuction = latestFinalized ?? nextScheduled ?? null;
+      const currentSlotMonthlyPay = refAuction
+        ? refAuction.status === 'Finalized' && refAuction.monthlyPayPerSlot
+          ? refAuction.monthlyPayPerSlot
+          : calculateAuction({
+              chitAmount: g.chitAmount,
+              totalSlots: g.totalSlots,
+              durationMonths: g.durationMonths,
+              monthNumber: refAuction.monthNumber,
+              ownerCommission: g.ownerCommission,
+              chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
+            }).monthlyPayPerSlot
+        : null;
+      const winningAuction =
+        gAuctions.find((a) => a.status === 'Finalized' && a.winningMembershipId === m.id) ?? null;
+
       return {
         id: m.id,
         chitGroupName: g.name,
+        chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
         chitAmount: g.chitAmount,
         durationMonths: g.durationMonths,
         totalSlots: g.totalSlots,
@@ -220,7 +374,16 @@ router.get('/chits', async (req: AuthRequest, res) => {
         membershipNumber: m.membershipNumber,
         joiningDate: m.joiningDate,
         membershipStatus: m.status,
-        isJoint: members.length === 2,
+        isJoint,
+        currentSlotMonthlyPay,
+        myMonthlyShare: currentSlotMonthlyPay
+          ? calculateMemberShare(currentSlotMonthlyPay, isJoint)
+          : null,
+        wonMonthNumber: winningAuction?.monthNumber ?? null,
+        wonSlotCashInHand: winningAuction?.cashInHand ?? null,
+        myPayoutShare: winningAuction?.cashInHand
+          ? calculateMemberShare(winningAuction.cashInHand, isJoint)
+          : null,
         jointCoMember: coMember
           ? {
               fullName: coMember.fullName,
@@ -259,6 +422,7 @@ router.get('/auctions', async (req: AuthRequest, res) => {
       const g = data.groupMap.get(a.chitGroupId)!;
       const isMyWin = Boolean(a.winningMembershipId && myMembershipSet.has(a.winningMembershipId));
       const winNum = a.winningMembershipId ? (winNumMap.get(a.winningMembershipId) ?? null) : null;
+      const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
       const preview =
         a.status === 'Finalized'
           ? {
@@ -275,23 +439,25 @@ router.get('/auctions', async (req: AuthRequest, res) => {
               durationMonths: g.durationMonths,
               monthNumber: a.monthNumber,
               ownerCommission: g.ownerCommission,
+              chitType,
             });
 
       return {
         id: a.id,
         chitGroupName: g.name,
+        chitType,
         monthNumber: a.monthNumber,
         scheduledDate: a.scheduledDate,
         actualAuctionDate: a.actualAuctionDate,
         status: a.status,
-        isSpecialMonth: a.isSpecialMonth,
+        isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
         winningMembershipNumber: winNum,
         isMyWin,
         resultLabel:
           a.status === 'Finalized'
             ? isMyWin
-              ? `Won by your membership (Member #${String(winNum ?? 0).padStart(2, '0')})`
-              : `Member #${String(winNum ?? 0).padStart(2, '0')}`
+              ? `${chitType === 'fixed' ? 'Payout to your slot' : 'Won by your slot'} (Slot #${String(winNum ?? 0).padStart(2, '0')})`
+              : `Slot #${String(winNum ?? 0).padStart(2, '0')}`
             : 'Scheduled',
         ...preview,
       };
@@ -318,8 +484,11 @@ router.get('/payments', async (req: AuthRequest, res) => {
       dueDate: string;
       auctionStatus: string;
       expectedAmount: string;
+      myExpectedAmount: string;
       totalPaid: string;
+      myPaidAmount: string;
       remainingBalance: string;
+      myRemainingBalance: string;
       excessAmount: string;
       status: string;
       lastPaymentDate: string | null;
@@ -367,26 +536,50 @@ router.get('/payments', async (req: AuthRequest, res) => {
                 durationMonths: g.durationMonths,
                 monthNumber: a.monthNumber,
                 ownerCommission: g.ownerCommission,
+                chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
               }).monthlyPayPerSlot;
 
+        const isJoint = members.length === 2;
+        const slotExpectedInput = m.status === 'Withdrawn' ? '0' : expected;
         const summary = calculatePaymentSummary(
-          m.status === 'Withdrawn' ? '0' : expected,
+          slotExpectedInput,
           entries.map((e) => e.amount),
           a.dueDate,
           today,
+        );
+        const myExpectedAmount = calculateMemberShare(summary.expectedAmount, isJoint);
+        const myPaidAmount = isJoint
+          ? sumMoney(
+              data.myPayments
+                .filter(
+                  (p) =>
+                    p.auctionId === a.id &&
+                    p.membershipId === m.id &&
+                    p.paidByCustomerId === customerId,
+                )
+                .map((p) => p.amount),
+            )
+          : summary.totalPaid;
+        const myRemainingBalance = calculateMemberRemaining(
+          myExpectedAmount,
+          myPaidAmount,
+          summary.remainingBalance,
         );
 
         rows.push({
           key: `${m.id}:${a.id}`,
           chitGroupName: g.name,
           membershipNumber: m.membershipNumber,
-          isJoint: members.length === 2,
+          isJoint,
           monthNumber: a.monthNumber,
           dueDate: a.dueDate,
           auctionStatus: a.status,
           expectedAmount: summary.expectedAmount,
+          myExpectedAmount,
           totalPaid: summary.totalPaid,
+          myPaidAmount,
           remainingBalance: summary.remainingBalance,
+          myRemainingBalance,
           excessAmount: summary.excessAmount,
           status: summary.status,
           lastPaymentDate: entries[0]?.paymentDate ?? null,
@@ -434,9 +627,24 @@ router.get('/payouts', async (req: AuthRequest, res) => {
           proofFileName: po.proofFileId ? (data.fileNameMap.get(po.proofFileId) ?? null) : null,
         }));
 
+      const winMembers = data.mcMap.get(a.winningMembershipId!) ?? [];
+      const isJoint = winMembers.length === 2;
       const summary = calculatePayoutSummary(
         a.cashInHand ?? '0',
         entries.map((e) => e.amount),
+      );
+      const myCashInHand = calculateMemberShare(summary.cashInHand, isJoint);
+      const myTotalPaid = isJoint
+        ? sumMoney(
+            data.myPayouts
+              .filter((po) => po.auctionId === a.id && po.paidToCustomerId === customerId)
+              .map((po) => po.amount),
+          )
+        : summary.totalPaid;
+      const myRemainingBalance = calculateMemberRemaining(
+        myCashInHand,
+        myTotalPaid,
+        summary.remainingBalance,
       );
 
       return {
@@ -445,9 +653,13 @@ router.get('/payouts', async (req: AuthRequest, res) => {
         monthNumber: a.monthNumber,
         auctionDate: a.actualAuctionDate ?? a.scheduledDate,
         membershipNumber: mNumMap.get(a.winningMembershipId!) ?? 0,
+        isJoint,
         cashInHand: summary.cashInHand,
+        myCashInHand,
         totalPaid: summary.totalPaid,
+        myTotalPaid,
         remainingBalance: summary.remainingBalance,
+        myRemainingBalance,
         status: summary.status,
         payouts: entries,
       };

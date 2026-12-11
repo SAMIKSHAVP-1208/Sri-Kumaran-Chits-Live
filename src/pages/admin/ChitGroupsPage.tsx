@@ -6,8 +6,8 @@ import { Modal } from '../../components/Modal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
 import { apiDelete, apiGet, apiPost, apiPut } from '../../services/api';
-import type { ChitGroupItem, ChitStatus } from '../../types';
-import { calculateAuction } from '../../utils/chitCalculations';
+import type { ChitGroupItem, ChitStatus, ChitType } from '../../types';
+import { calculateAuction, calculateMemberShare } from '../../utils/chitCalculations';
 import { formatDate, formatINR, getStatusTextClass, todayISO } from '../../utils/formatters';
 
 const STATUSES: ChitStatus[] = ['Upcoming', 'Registration Open', 'Active', 'Completed', 'Closed'];
@@ -26,6 +26,7 @@ export function ChitGroupsPage() {
   const [editing, setEditing] = useState<ChitGroupItem | null>(null);
   const [form, setForm] = useState({
     name: '',
+    chitType: 'auction' as ChitType,
     chitAmount: '',
     durationMonths: '15',
     totalSlots: '15',
@@ -68,6 +69,7 @@ export function ChitGroupsPage() {
     setEditing(null);
     setForm({
       name: '',
+      chitType: 'auction',
       chitAmount: '',
       durationMonths: '15',
       totalSlots: '15',
@@ -86,6 +88,7 @@ export function ChitGroupsPage() {
     setEditing(g);
     setForm({
       name: g.name,
+      chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
       chitAmount: String(Number(g.chitAmount)),
       durationMonths: String(g.durationMonths),
       totalSlots: String(g.totalSlots),
@@ -105,21 +108,22 @@ export function ChitGroupsPage() {
       const amt = Number(form.chitAmount);
       const dur = Number(form.durationMonths);
       const slots = Number(form.totalSlots);
-      const comm = Number(form.ownerCommission || 0);
+      const comm = form.chitType === 'fixed' ? 0 : Number(form.ownerCommission || 0);
       if (amt > 0 && Number.isInteger(dur) && dur >= 1 && Number.isInteger(slots) && slots >= 1 && comm >= 0) {
         return calculateAuction({
           chitAmount: form.chitAmount,
           totalSlots: slots,
           durationMonths: dur,
           monthNumber: 1,
-          ownerCommission: form.ownerCommission || '0',
+          ownerCommission: form.chitType === 'fixed' ? '0' : form.ownerCommission || '0',
+          chitType: form.chitType,
         });
       }
     } catch {
       // Ignore incomplete form input
     }
     return null;
-  }, [form.chitAmount, form.durationMonths, form.totalSlots, form.ownerCommission]);
+  }, [form.chitAmount, form.durationMonths, form.totalSlots, form.ownerCommission, form.chitType]);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -128,13 +132,14 @@ export function ChitGroupsPage() {
     try {
       const payload = {
         name: form.name.trim(),
+        chitType: form.chitType,
         chitAmount: form.chitAmount,
         durationMonths: Number(form.durationMonths),
         totalSlots: Number(form.totalSlots),
         startDate: form.startDate,
         auctionDay: Number(form.auctionDay),
         monthlyDueDay: Number(form.monthlyDueDay),
-        ownerCommission: form.ownerCommission,
+        ownerCommission: form.chitType === 'fixed' ? '0' : form.ownerCommission,
         status: form.status,
         notes: form.notes.trim(),
       };
@@ -144,7 +149,7 @@ export function ChitGroupsPage() {
       } else {
         await apiPost('/api/admin/chit-groups', payload);
         setSuccess(
-          `Created chit group "${payload.name}" with ${payload.durationMonths} monthly auctions scheduled.`,
+          `Created ${payload.chitType === 'fixed' ? 'fixed payment' : 'auction-based'} chit group "${payload.name}" with ${payload.durationMonths} monthly entries scheduled.`,
         );
       }
       setModalOpen(false);
@@ -193,8 +198,8 @@ export function ChitGroupsPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-sm text-slate-600">
-            Manage chit groups, monthly auction schedules, and configurable owner commissions. Global
-            interest rate is fixed at 1.4%.
+            Manage auction-based and fixed payment chit groups, monthly schedules, and slot
+            enrollments.
           </p>
         </div>
         <button
@@ -290,15 +295,26 @@ export function ChitGroupsPage() {
                 {filtered.map((g) => (
                   <tr key={g.id} className="hover:bg-slate-50/70">
                     <td className="py-3.5 px-6 whitespace-nowrap">
-                      <Link
-                        to={`/admin/chit-groups/${g.id}`}
-                        className="font-medium text-slate-900 hover:text-blue-700 hover:underline underline-offset-2"
-                      >
-                        {g.name}
-                      </Link>
-                      {g.isArchived && (
-                        <span className="text-xs text-slate-400 ml-2">· Archived</span>
-                      )}
+                      <div className="flex items-center gap-2">
+                        <Link
+                          to={`/admin/chit-groups/${g.id}`}
+                          className="font-medium text-slate-900 hover:text-blue-700 hover:underline underline-offset-2"
+                        >
+                          {g.name}
+                        </Link>
+                        <span
+                          className={`text-[11px] font-medium px-1.5 py-0.5 rounded border ${
+                            g.chitType === 'fixed'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-50 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {g.chitType === 'fixed' ? 'Fixed' : 'Auction'}
+                        </span>
+                        {g.isArchived && (
+                          <span className="text-xs text-slate-400">· Archived</span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3.5 px-4 text-right tabular-money text-slate-900 whitespace-nowrap">
                       {formatINR(g.chitAmount)}
@@ -315,7 +331,7 @@ export function ChitGroupsPage() {
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                      {formatINR(g.ownerCommission)}
+                      {g.chitType === 'fixed' ? '—' : formatINR(g.ownerCommission)}
                     </td>
                     <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
                       {formatDate(g.startDate)}
@@ -398,9 +414,53 @@ export function ChitGroupsPage() {
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
               required
-              placeholder="e.g., Kumaran Gold ₹3 Lakh — Series A"
+              placeholder="e.g., 2LAKHS-CHIT_GROUP"
               className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
             />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">Chit Type</label>
+            <div className="grid sm:grid-cols-2 gap-2.5">
+              {(
+                [
+                  {
+                    value: 'auction',
+                    title: 'Auction-Based Chit',
+                    desc: 'Monthly bidding determines dividend and payable amount.',
+                  },
+                  {
+                    value: 'fixed',
+                    title: 'Fixed Payment Chit',
+                    desc: 'No bidding. Equal monthly installment (Chit Amount ÷ Duration).',
+                  },
+                ] as const
+              ).map((option) => {
+                const selected = form.chitType === option.value;
+                const locked = Boolean(editing && editing.finalizedAuctions > 0);
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    disabled={locked}
+                    onClick={() => setForm({ ...form, chitType: option.value })}
+                    className={`text-left p-3 rounded-lg border transition-colors ${
+                      selected
+                        ? 'border-blue-700 bg-blue-50/70 text-slate-900'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                    } ${locked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                  >
+                    <span className="block text-sm font-medium">{option.title}</span>
+                    <span className="block text-xs text-slate-500 mt-0.5">{option.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {editing && editing.finalizedAuctions > 0 && (
+              <p className="text-[11px] text-slate-500 mt-1">
+                Chit type is locked once at least one month has been finalized.
+              </p>
+            )}
           </div>
 
           <div className="grid sm:grid-cols-3 gap-4">
@@ -464,7 +524,7 @@ export function ChitGroupsPage() {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Auction Day (1–28)
+                {form.chitType === 'fixed' ? 'Payout Day (1–28)' : 'Auction Day (1–28)'}
               </label>
               <input
                 type="number"
@@ -492,48 +552,79 @@ export function ChitGroupsPage() {
             </div>
           </div>
 
-          <div className="grid sm:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Owner Commission (₹)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={form.ownerCommission}
-                onChange={(e) => setForm({ ...form, ownerCommission: e.target.value })}
-                required
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg tabular-money"
-              />
+          {form.chitType === 'fixed' ? (
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                <select
+                  value={form.status}
+                  onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  {STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Bidding / Commission
+                </label>
+                <input
+                  type="text"
+                  value="None (Fixed monthly installment)"
+                  readOnly
+                  disabled
+                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Interest Rate (Fixed)
-              </label>
-              <input
-                type="text"
-                value="1.4%"
-                readOnly
-                disabled
-                className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600 tabular-nums"
-              />
+          ) : (
+            <div className="grid sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Owner Commission (₹)
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={form.ownerCommission}
+                  onChange={(e) => setForm({ ...form, ownerCommission: e.target.value })}
+                  required
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg tabular-money"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Interest Rate (Fixed)
+                </label>
+                <input
+                  type="text"
+                  value="1.4%"
+                  readOnly
+                  disabled
+                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600 tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                <select
+                  value={form.status}
+                  onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  {STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-              <select
-                value={form.status}
-                onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-              >
-                {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+          )}
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Notes (Optional)</label>
@@ -547,38 +638,71 @@ export function ChitGroupsPage() {
 
           {month1Preview && (
             <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
-              <p className="text-xs font-semibold text-slate-700 mb-2">
-                Month 1 Calculation Preview (1.4% fixed · {form.totalSlots} slots)
-              </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div>
-                  <span className="text-slate-500 block">Interest</span>
-                  <span className="tabular-money font-medium text-slate-900">
-                    {formatINR(month1Preview.interestAmount)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Discount</span>
-                  <span className="tabular-money font-medium text-slate-900">
-                    {formatINR(month1Preview.discountAmount)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Monthly Pay / Slot</span>
-                  <span className="tabular-money font-semibold text-blue-700">
-                    {formatINR(month1Preview.monthlyPayPerSlot)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Cash in Hand</span>
-                  <span className="tabular-money font-semibold text-emerald-700">
-                    {formatINR(month1Preview.cashInHand)}
-                  </span>
-                </div>
-              </div>
-              <p className="text-xs text-slate-500 mt-2">
-                Second month and final month apply zero discount and zero owner commission.
-              </p>
+              {form.chitType === 'fixed' ? (
+                <>
+                  <p className="text-xs font-semibold text-slate-700 mb-2">
+                    Fixed Payment Schedule Preview ({form.durationMonths} months · {form.totalSlots} slots)
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">Fixed Installment / Slot</span>
+                      <span className="tabular-money font-semibold text-blue-700 text-sm">
+                        {formatINR(month1Preview.monthlyPayPerSlot)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Joint Slot Share (50/50)</span>
+                      <span className="tabular-money font-medium text-slate-900 text-sm">
+                        {formatINR(calculateMemberShare(month1Preview.monthlyPayPerSlot, true))} each
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Fixed Monthly Payout</span>
+                      <span className="tabular-money font-semibold text-emerald-700 text-sm">
+                        {formatINR(month1Preview.cashInHand)}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-2">
+                    No monthly auction bidding. Each month records which slot received the fixed payout.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs font-semibold text-slate-700 mb-2">
+                    Month 1 Default Calculation Preview (1.4% fixed · {form.totalSlots} slots)
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">Interest</span>
+                      <span className="tabular-money font-medium text-slate-900">
+                        {formatINR(month1Preview.interestAmount)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Discount</span>
+                      <span className="tabular-money font-medium text-slate-900">
+                        {formatINR(month1Preview.discountAmount)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Monthly Pay / Slot</span>
+                      <span className="tabular-money font-semibold text-blue-700">
+                        {formatINR(month1Preview.monthlyPayPerSlot)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Cash in Hand</span>
+                      <span className="tabular-money font-semibold text-emerald-700">
+                        {formatINR(month1Preview.cashInHand)}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-2">
+                    You can also upload WhatsApp auction proof when finalizing each month to auto-fill custom bids and dividend.
+                  </p>
+                </>
+              )}
             </div>
           )}
 

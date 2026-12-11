@@ -2,6 +2,7 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Paperclip, X } from 'lucide-react';
 import { ApiError, apiPost, apiPut, uploadAdminFile } from '../services/api';
 import type { MembershipCollectionRow, PaymentEntry, PaymentMethod } from '../types';
+import { calculateMemberShare } from '../utils/chitCalculations';
 import { formatINR, formatMembershipLabel, todayISO } from '../utils/formatters';
 import { Modal } from './Modal';
 import { NoticeBanner } from './UiStates';
@@ -179,6 +180,15 @@ export function PaymentRecordModal({
           <p className="tabular-money font-semibold text-slate-900 mt-0.5">
             {formatINR(row.expectedAmount)}
           </p>
+          {row.isJoint && (
+            <p className="text-[11px] text-blue-700 tabular-money mt-0.5">
+              50% split:{' '}
+              {formatINR(
+                row.perMemberExpectedAmount ?? calculateMemberShare(row.expectedAmount, true),
+              )}{' '}
+              each
+            </p>
+          )}
         </div>
         <div>
           <p className="text-xs text-slate-500">Total Paid</p>
@@ -217,9 +227,27 @@ export function PaymentRecordModal({
 
         <div className="grid sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              Amount Received (₹)
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-xs font-medium text-slate-700">Amount Received (₹)</label>
+              {row.isJoint && !editingEntry && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const half =
+                      row.perMemberExpectedAmount ??
+                      calculateMemberShare(row.expectedAmount, true);
+                    setAmount(half);
+                    setDuplicateWarning(null);
+                    setConfirmDuplicate(false);
+                    setOverpaymentWarning(null);
+                    setConfirmOverpayment(false);
+                  }}
+                  className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+                >
+                  Use 50% share
+                </button>
+              )}
+            </div>
             <input
               type="number"
               step="0.01"

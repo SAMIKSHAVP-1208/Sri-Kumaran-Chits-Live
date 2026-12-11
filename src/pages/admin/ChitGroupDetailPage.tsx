@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  FileUp,
   Pencil,
   Plus,
   UserMinus,
@@ -30,6 +31,7 @@ import type {
   PaymentEntry,
   WinnerPayoutSummaryRow,
 } from '../../types';
+import { calculateMemberShare } from '../../utils/chitCalculations';
 import {
   formatDate,
   formatINR,
@@ -89,6 +91,7 @@ export function ChitGroupDetailPage() {
 
   // Enroll new membership slot modal
   const [enrollOpen, setEnrollOpen] = useState(false);
+  const [selectedSlotNumber, setSelectedSlotNumber] = useState<number>(1);
   const [isJointEnroll, setIsJointEnroll] = useState(false);
   const [primaryCustomerId, setPrimaryCustomerId] = useState('');
   const [secondaryCustomerId, setSecondaryCustomerId] = useState('');
@@ -133,6 +136,9 @@ export function ChitGroupDetailPage() {
 
   // Finalize auction modal
   const [finalizeAuction, setFinalizeAuction] = useState<AuctionItem | null>(null);
+  const [finalizeProofFile, setFinalizeProofFile] = useState<File | null>(null);
+  const quickProofAuctionRef = useRef<AuctionItem | null>(null);
+  const quickProofInputRef = useRef<HTMLInputElement | null>(null);
 
   // Collections tab state
   const [selectedMonth, setSelectedMonth] = useState<number>(1);
@@ -224,39 +230,130 @@ export function ChitGroupDetailPage() {
     }
   };
 
+  const openEnrollModal = () => {
+    if (!detail) return;
+    const total = detail.chitGroup.totalSlots;
+    const byNum = new Map(detail.memberships.map((m) => [m.membershipNumber, m]));
+
+    let firstEmpty: number | null = null;
+    let firstShareable: number | null = null;
+    for (let n = 1; n <= total; n++) {
+      const existing = byNum.get(n);
+      if (!existing && firstEmpty === null) firstEmpty = n;
+      if (existing && existing.status !== 'Withdrawn' && existing.customers.length < 2 && firstShareable === null) {
+        firstShareable = n;
+      }
+    }
+
+    if (firstEmpty !== null) {
+      setIsJointEnroll(false);
+      setSelectedSlotNumber(firstEmpty);
+    } else if (firstShareable !== null) {
+      setIsJointEnroll(true);
+      setSelectedSlotNumber(firstShareable);
+    } else {
+      setIsJointEnroll(false);
+      setSelectedSlotNumber(1);
+    }
+
+    setPrimaryCustomerId('');
+    setSecondaryCustomerId('');
+    setJoiningDate(todayISO());
+    setEnrollStatus('Active');
+    setEnrollNotes('');
+    setEnrollError(null);
+    setQuickAddTarget(null);
+    setEnrollOpen(true);
+  };
+
+  const handleEnrollTypeChange = (nextIsJoint: boolean) => {
+    setIsJointEnroll(nextIsJoint);
+    setEnrollError(null);
+    if (!nextIsJoint) {
+      setSecondaryCustomerId('');
+      if (detail) {
+        const byNum = new Map(detail.memberships.map((m) => [m.membershipNumber, m]));
+        if (byNum.has(selectedSlotNumber)) {
+          for (let n = 1; n <= detail.chitGroup.totalSlots; n++) {
+            if (!byNum.has(n)) {
+              setSelectedSlotNumber(n);
+              break;
+            }
+          }
+        }
+      }
+    }
+  };
+
   const handleEnrollSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!id) return;
+    if (!id || !detail) return;
     setEnrollError(null);
 
+    const existingOnSlot = detail.memberships.find((m) => m.membershipNumber === selectedSlotNumber);
+    const joiningExistingSlot = Boolean(
+      existingOnSlot && existingOnSlot.status !== 'Withdrawn' && existingOnSlot.customers.length === 1,
+    );
+
+    if (existingOnSlot) {
+      if (existingOnSlot.status === 'Withdrawn') {
+        setEnrollError(`${formatMembershipLabel(selectedSlotNumber)} is withdrawn. Choose another slot number.`);
+        return;
+      }
+      if (existingOnSlot.customers.length >= 2) {
+        setEnrollError(`${formatMembershipLabel(selectedSlotNumber)} already has 2 joint members.`);
+        return;
+      }
+      if (!isJointEnroll) {
+        setEnrollError(
+          `${formatMembershipLabel(selectedSlotNumber)} is already occupied. Switch to Joint / Shared (50-50) to add a second co-member.`,
+        );
+        return;
+      }
+    }
+
     if (!primaryCustomerId) {
-      setEnrollError('Select the primary customer for this membership slot.');
+      setEnrollError(
+        joiningExistingSlot
+          ? 'Select the second co-member to share this slot.'
+          : 'Select a customer for this membership slot.',
+      );
       return;
     }
-    if (isJointEnroll) {
-      if (!secondaryCustomerId) {
-        setEnrollError('Select the second joint customer or switch to Individual membership.');
-        return;
-      }
-      if (secondaryCustomerId === primaryCustomerId) {
-        setEnrollError('The same customer cannot be added twice to the same membership slot.');
-        return;
-      }
+
+    const customerIds =
+      isJointEnroll && !joiningExistingSlot && secondaryCustomerId
+        ? [primaryCustomerId, secondaryCustomerId]
+        : [primaryCustomerId];
+
+    if (customerIds.length === 2 && customerIds[0] === customerIds[1]) {
+      setEnrollError('The same customer cannot be added twice to the same membership slot.');
+      return;
     }
 
     setEnrollSaving(true);
     try {
-      await apiPost(`/api/admin/chit-groups/${id}/memberships`, {
-        customerIds: isJointEnroll ? [primaryCustomerId, secondaryCustomerId] : [primaryCustomerId],
-        joiningDate,
-        status: enrollStatus,
-        notes: enrollNotes.trim(),
-      });
+      const res = await apiPost<{ joinedExisting?: boolean }>(
+        `/api/admin/chit-groups/${id}/memberships`,
+        {
+          slotNumber: selectedSlotNumber,
+          membershipType: isJointEnroll ? 'joint' : 'individual',
+          customerIds,
+          joiningDate,
+          status: enrollStatus,
+          notes: enrollNotes.trim(),
+        },
+      );
       setEnrollOpen(false);
+      const slotLabel = formatMembershipLabel(selectedSlotNumber);
       setSuccess(
-        isJointEnroll
-          ? 'Enrolled new joint membership slot (counts as 1 slot).'
-          : 'Enrolled new individual membership slot.',
+        res.joinedExisting
+          ? `Added second co-member to ${slotLabel} (Joint 50/50 — still counts as 1 slot).`
+          : customerIds.length === 2
+            ? `Enrolled joint membership at ${slotLabel} (50/50 split — counts as 1 slot).`
+            : isJointEnroll
+              ? `Assigned ${slotLabel} (1 of 2 joint holders enrolled). You can add the second co-member to ${slotLabel} anytime.`
+              : `Enrolled individual member at ${slotLabel}.`,
       );
       await loadDetail();
     } catch (err) {
@@ -379,6 +476,28 @@ export function ChitGroupDetailPage() {
   }
 
   const { chitGroup: g, memberships: slotList, auctions: auctionList, winnerPayouts } = detail;
+  const slotsByNumber = new Map(slotList.map((m) => [m.membershipNumber, m]));
+  const hasEmptySlot = Array.from({ length: g.totalSlots }, (_, i) => i + 1).some(
+    (n) => !slotsByNumber.has(n),
+  );
+  const hasShareableSlot = slotList.some(
+    (m) => m.status !== 'Withdrawn' && m.customers.length < 2,
+  );
+  const canEnroll = g.status !== 'Closed' && (hasEmptySlot || hasShareableSlot);
+  const selectedSlotExisting = slotsByNumber.get(selectedSlotNumber) ?? null;
+  const isJoiningExistingSlot = Boolean(
+    isJointEnroll &&
+      selectedSlotExisting &&
+      selectedSlotExisting.status !== 'Withdrawn' &&
+      selectedSlotExisting.customers.length === 1,
+  );
+  const latestFinalizedAuction = [...auctionList]
+    .filter((a) => a.status === 'Finalized')
+    .sort((a, b) => b.monthNumber - a.monthNumber)[0];
+  const nextScheduledAuction = auctionList.find((a) => a.status === 'Scheduled');
+  const currentRefAuction = latestFinalizedAuction ?? nextScheduledAuction ?? null;
+  const currentSlotMonthlyPay = currentRefAuction?.preview.monthlyPayPerSlot ?? null;
+
   const eligibleWinners = slotList.filter((m) => m.status !== 'Withdrawn' && !m.hasWon);
   const collectionPct =
     Number(g.totalExpected) > 0
@@ -399,7 +518,18 @@ export function ChitGroupDetailPage() {
             <ArrowLeft className="w-3.5 h-3.5" />
             Chit Groups
           </Link>
-          <h2 className="text-2xl font-semibold text-slate-900 tracking-tight">{g.name}</h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-2xl font-semibold text-slate-900 tracking-tight">{g.name}</h2>
+            <span
+              className={`text-xs font-medium px-2 py-0.5 rounded border ${
+                g.chitType === 'fixed'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-slate-50 text-slate-600 border-slate-200'
+              }`}
+            >
+              {g.chitType === 'fixed' ? 'Fixed Payment Chit' : 'Auction-Based Chit'}
+            </span>
+          </div>
           <p className="text-sm text-slate-500 mt-1">
             <span className="tabular-money text-slate-700 font-medium">
               {formatINR(g.chitAmount)}
@@ -421,22 +551,12 @@ export function ChitGroupDetailPage() {
           )}
           <button
             type="button"
-            onClick={() => {
-              setIsJointEnroll(false);
-              setPrimaryCustomerId('');
-              setSecondaryCustomerId('');
-              setJoiningDate(todayISO());
-              setEnrollStatus('Active');
-              setEnrollNotes('');
-              setEnrollError(null);
-              setQuickAddTarget(null);
-              setEnrollOpen(true);
-            }}
-            disabled={g.filledSlots >= g.totalSlots || g.status === 'Closed'}
+            onClick={openEnrollModal}
+            disabled={!canEnroll}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            Enroll Slot
+            Enroll Member
           </button>
         </div>
       </div>
@@ -460,7 +580,9 @@ export function ChitGroupDetailPage() {
                     : 'border-transparent text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {tab.label}
+                {tab.id === 'auctions' && g.chitType === 'fixed'
+                  ? 'Monthly Schedule'
+                  : tab.label}
               </button>
             );
           })}
@@ -503,7 +625,17 @@ export function ChitGroupDetailPage() {
                 <dd className="text-slate-900">{formatDate(g.startDate)}</dd>
               </div>
               <div className="py-3 flex justify-between gap-4">
-                <dt className="text-slate-500">Auction Day / Monthly Due Day</dt>
+                <dt className="text-slate-500">Chit Type</dt>
+                <dd className="font-medium text-slate-900">
+                  {g.chitType === 'fixed' ? 'Fixed Payment Chit' : 'Auction-Based Chit'}
+                </dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-slate-500">
+                  {g.chitType === 'fixed'
+                    ? 'Payout Day / Monthly Due Day'
+                    : 'Auction Day / Monthly Due Day'}
+                </dt>
                 <dd className="tabular-nums text-slate-900">
                   Day {g.auctionDay} / Day {g.monthlyDueDay}
                 </dd>
@@ -512,16 +644,27 @@ export function ChitGroupDetailPage() {
                 <dt className="text-slate-500">Current Status</dt>
                 <dd className={getStatusTextClass(g.status)}>{g.status}</dd>
               </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-slate-500">Interest Rate</dt>
-                <dd className="tabular-nums text-slate-900">1.4% (Globally fixed)</dd>
-              </div>
-              <div className="py-3 flex justify-between gap-4">
-                <dt className="text-slate-500">Owner Commission</dt>
-                <dd className="tabular-money text-slate-900">
-                  {formatINR(g.ownerCommission)} per normal month
-                </dd>
-              </div>
+              {g.chitType === 'fixed' ? (
+                <div className="py-3 flex justify-between gap-4">
+                  <dt className="text-slate-500">Fixed Monthly Installment / Slot</dt>
+                  <dd className="tabular-money font-semibold text-blue-700">
+                    {currentSlotMonthlyPay ? formatINR(currentSlotMonthlyPay) : '—'}
+                  </dd>
+                </div>
+              ) : (
+                <>
+                  <div className="py-3 flex justify-between gap-4">
+                    <dt className="text-slate-500">Interest Rate</dt>
+                    <dd className="tabular-nums text-slate-900">1.4% (Globally fixed)</dd>
+                  </div>
+                  <div className="py-3 flex justify-between gap-4">
+                    <dt className="text-slate-500">Owner Commission</dt>
+                    <dd className="tabular-money text-slate-900">
+                      {formatINR(g.ownerCommission)} per normal month
+                    </dd>
+                  </div>
+                </>
+              )}
               {g.notes && (
                 <div className="py-3">
                   <dt className="text-slate-500 mb-1">Notes</dt>
@@ -568,16 +711,31 @@ export function ChitGroupDetailPage() {
             </div>
 
             <div className="pt-4 border-t border-slate-100 text-xs text-slate-600 space-y-1.5 leading-relaxed">
-              <p className="font-medium text-slate-800">Calculation Rule Reminder</p>
-              <p>
-                Normal months use Interest = 1.4% of Chit Amount, Discount = Interest × (Slots −
-                Month + 1), and configured Owner Commission of {formatINR(g.ownerCommission)}.
-              </p>
-              <p>
-                Month 2 and Month {g.durationMonths}
-                {g.durationMonths === 2 ? ' (same final month, applied once)' : ''} carry ₹0
-                discount and ₹0 owner commission.
-              </p>
+              {g.chitType === 'fixed' ? (
+                <>
+                  <p className="font-medium text-slate-800">Fixed Payment Schedule</p>
+                  <p>
+                    No monthly auction bidding. Each slot pays a fixed monthly installment of Chit
+                    Amount ÷ {g.durationMonths} months (split 50/50 for joint slots), and each
+                    month records which slot received the full {formatINR(g.chitAmount)} payout.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="font-medium text-slate-800">Calculation Rule Reminder</p>
+                  <p>
+                    Default months use Interest = 1.4% of Chit Amount, Discount = Interest × (Slots
+                    − Month + 1), and Owner Commission of {formatINR(g.ownerCommission)}. You can
+                    also enter a custom winning bid or auto-fill directly from a WhatsApp auction
+                    proof when finalizing a month.
+                  </p>
+                  <p>
+                    Month 2 and Month {g.durationMonths}
+                    {g.durationMonths === 2 ? ' (same final month, applied once)' : ''} carry ₹0
+                    discount and ₹0 owner commission under the default formula.
+                  </p>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -598,37 +756,32 @@ export function ChitGroupDetailPage() {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setIsJointEnroll(false);
-                setPrimaryCustomerId('');
-                setSecondaryCustomerId('');
-                setEnrollError(null);
-                setQuickAddTarget(null);
-                setEnrollOpen(true);
-              }}
-              disabled={g.filledSlots >= g.totalSlots}
+              onClick={openEnrollModal}
+              disabled={!canEnroll}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
-              Add Membership Slot
+              Enroll Member
             </button>
           </div>
 
           {slotList.length === 0 ? (
             <EmptyState
               title="No members enrolled yet"
-              description="Enroll an existing customer or create a new profile. You can assign one individual or two joint customers to each slot."
+              description="Enroll an existing customer or create a new profile. You can assign a specific slot number (1 to total slots) for an individual or two joint 50/50 co-members."
             />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
-                    <th className="py-3 px-6">Membership No.</th>
-                    <th className="py-3 px-4">Type</th>
+                    <th className="py-3 px-6">Slot #</th>
+                    <th className="py-3 px-4">Type / Share</th>
                     <th className="py-3 px-4">Customer(s)</th>
                     <th className="py-3 px-4">Joined</th>
-                    <th className="py-3 px-4">Auction Status</th>
+                    <th className="py-3 px-4">
+                      {g.chitType === 'fixed' ? 'Payout Status' : 'Auction Status'}
+                    </th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-6 text-right">Joint Action</th>
                   </tr>
@@ -637,10 +790,37 @@ export function ChitGroupDetailPage() {
                   {slotList.map((m) => (
                     <tr key={m.id} className="hover:bg-slate-50/70 align-top">
                       <td className="py-3.5 px-6 font-medium text-slate-900 tabular-nums whitespace-nowrap">
-                        {formatMembershipLabel(m.membershipNumber)}
+                        <div className="inline-flex items-center gap-2">
+                          <span>{formatMembershipLabel(m.membershipNumber)}</span>
+                          {m.isJoint && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                              Joint
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3.5 px-4 text-xs whitespace-nowrap text-slate-600">
-                        {m.isJoint ? 'Joint (2/2)' : 'Individual (1/2)'}
+                        {m.isJoint ? (
+                          <div>
+                            <span className="font-medium text-blue-700">Joint (2/2)</span>
+                            <span className="block text-[11px] text-slate-500 mt-0.5">
+                              50/50 split
+                              {currentSlotMonthlyPay
+                                ? ` · ${formatINR(calculateMemberShare(currentSlotMonthlyPay, true))} ea`
+                                : ''}
+                            </span>
+                          </div>
+                        ) : (
+                          <div>
+                            <span>Individual (1/1)</span>
+                            <span className="block text-[11px] text-slate-500 mt-0.5">
+                              100% share
+                              {currentSlotMonthlyPay
+                                ? ` · ${formatINR(currentSlotMonthlyPay)}`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 space-y-1.5">
                         {m.customers.map((c) => (
@@ -650,6 +830,11 @@ export function ChitGroupDetailPage() {
                               <span className="text-xs text-slate-500 ml-2 tabular-nums">
                                 {c.phone}
                               </span>
+                              {m.isJoint && (
+                                <span className="text-[11px] text-blue-700 ml-1.5 font-medium">
+                                  · 50%
+                                </span>
+                              )}
                               {!c.isActive && (
                                 <span className="text-xs text-red-600 ml-1.5">· Inactive</span>
                               )}
@@ -679,7 +864,13 @@ export function ChitGroupDetailPage() {
                         {formatDate(m.joiningDate)}
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap">
-                        {m.hasWon ? `Won Month ${m.wonMonthNumber}` : 'Not yet won'}
+                        {m.hasWon
+                          ? g.chitType === 'fixed'
+                            ? `Received Month ${m.wonMonthNumber}`
+                            : `Won Month ${m.wonMonthNumber}`
+                          : g.chitType === 'fixed'
+                            ? 'Pending payout'
+                            : 'Not yet won'}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <select
@@ -726,16 +917,35 @@ export function ChitGroupDetailPage() {
         </div>
       )}
 
-      {/* TAB 3: MONTHLY AUCTIONS */}
+      {/* TAB 3: MONTHLY AUCTIONS / FIXED PAYOUT SCHEDULE */}
       {activeTab === 'auctions' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <input
+            ref={quickProofInputRef}
+            type="file"
+            accept="image/*,.pdf,.txt"
+            onChange={(e) => {
+              const file = e.target.files?.[0] ?? null;
+              e.target.value = '';
+              const target = quickProofAuctionRef.current;
+              quickProofAuctionRef.current = null;
+              if (file && target) {
+                setFinalizeProofFile(file);
+                setFinalizeAuction(target);
+              }
+            }}
+            className="hidden"
+          />
           <div className="px-6 py-4 border-b border-slate-200">
             <h3 className="text-sm font-semibold text-slate-900">
-              Monthly Auction Schedule & Results
+              {g.chitType === 'fixed'
+                ? 'Monthly Payout & Fixed Installment Schedule'
+                : 'Monthly Auction Schedule & Results'}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Calculations use the auction month number (M) and {g.totalSlots} total slots (N).
-              Finalized rows show locked snapshots.
+              {g.chitType === 'fixed'
+                ? `Fixed installment of ${currentSlotMonthlyPay ? formatINR(currentSlotMonthlyPay) : '—'} per slot each month (no bidding). Record which slot received each month’s payout.`
+                : `Calculations use the auction month number (M) and ${g.totalSlots} total slots (N), or an uploaded WhatsApp auction bid. Finalized rows show locked snapshots.`}
             </p>
           </div>
           <div className="overflow-x-auto">
@@ -743,13 +953,28 @@ export function ChitGroupDetailPage() {
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                   <th className="py-3 px-6">Month</th>
-                  <th className="py-3 px-4">Auction Date</th>
-                  <th className="py-3 px-4">Winner</th>
-                  <th className="py-3 px-4 text-right">Discount</th>
-                  <th className="py-3 px-4 text-right">After Discount</th>
-                  <th className="py-3 px-4 text-right">Monthly Pay</th>
-                  <th className="py-3 px-4 text-right">Commission</th>
-                  <th className="py-3 px-4 text-right">Cash in Hand</th>
+                  <th className="py-3 px-4">
+                    {g.chitType === 'fixed' ? 'Payout Date' : 'Auction Date'}
+                  </th>
+                  {g.chitType === 'fixed' && <th className="py-3 px-4">Due Date</th>}
+                  <th className="py-3 px-4">
+                    {g.chitType === 'fixed' ? 'Payout Recipient' : 'Winner'}
+                  </th>
+                  {g.chitType !== 'fixed' && (
+                    <>
+                      <th className="py-3 px-4 text-right">Discount / Bid</th>
+                      <th className="py-3 px-4 text-right">After Discount</th>
+                    </>
+                  )}
+                  <th className="py-3 px-4 text-right">
+                    {g.chitType === 'fixed' ? 'Fixed Monthly Pay' : 'Monthly Pay'}
+                  </th>
+                  {g.chitType !== 'fixed' && (
+                    <th className="py-3 px-4 text-right">Commission</th>
+                  )}
+                  <th className="py-3 px-4 text-right">
+                    {g.chitType === 'fixed' ? 'Fixed Payout Amount' : 'Cash in Hand'}
+                  </th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-6 text-right">Action</th>
                 </tr>
@@ -759,13 +984,18 @@ export function ChitGroupDetailPage() {
                   <tr key={a.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap tabular-nums">
                       Month {a.monthNumber}
-                      {a.isSpecialMonth && (
+                      {g.chitType !== 'fixed' && a.isSpecialMonth && (
                         <span className="text-xs text-gold-600 ml-1.5 font-normal">· Special</span>
                       )}
                     </td>
                     <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                       {formatDate(a.actualAuctionDate || a.scheduledDate)}
                     </td>
+                    {g.chitType === 'fixed' && (
+                      <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                        {formatDate(a.dueDate)}
+                      </td>
+                    )}
                     <td className="py-3 px-4 text-slate-800 whitespace-nowrap">
                       {a.status === 'Finalized' ? (
                         <span>
@@ -776,18 +1006,29 @@ export function ChitGroupDetailPage() {
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                      {formatINR(a.preview.discountAmount)}
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                      {formatINR(a.preview.afterDiscountAmount)}
-                    </td>
+                    {g.chitType !== 'fixed' && (
+                      <>
+                        <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
+                          <div>
+                            <span>{formatINR(a.preview.discountAmount)}</span>
+                            {a.winningBidAmount !== null && (
+                              <span className="block text-[10px] text-blue-700">Custom bid</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
+                          {formatINR(a.preview.afterDiscountAmount)}
+                        </td>
+                      </>
+                    )}
                     <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
                       {formatINR(a.preview.monthlyPayPerSlot)}
                     </td>
-                    <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                      {formatINR(a.preview.ownerCommission)}
-                    </td>
+                    {g.chitType !== 'fixed' && (
+                      <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
+                        {formatINR(a.preview.ownerCommission)}
+                      </td>
+                    )}
                     <td className="py-3 px-4 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
                       {formatINR(a.preview.cashInHand)}
                     </td>
@@ -796,7 +1037,7 @@ export function ChitGroupDetailPage() {
                     </td>
                     <td className="py-3 px-6 text-right whitespace-nowrap">
                       {a.status === 'Scheduled' ? (
-                        <div className="inline-flex items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
@@ -810,12 +1051,29 @@ export function ChitGroupDetailPage() {
                           >
                             <Calendar className="w-3.5 h-3.5" />
                           </button>
+                          {g.chitType !== 'fixed' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                quickProofAuctionRef.current = a;
+                                quickProofInputRef.current?.click();
+                              }}
+                              title="Upload WhatsApp Auction Proof (Image, PDF, or Text File)"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                            >
+                              <FileUp className="w-3.5 h-3.5" />
+                              Upload Proof
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => setFinalizeAuction(a)}
+                            onClick={() => {
+                              setFinalizeProofFile(null);
+                              setFinalizeAuction(a);
+                            }}
                             className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
                           >
-                            Finalize
+                            {g.chitType === 'fixed' ? 'Record Payout' : 'Finalize'}
                           </button>
                         </div>
                       ) : (
@@ -957,9 +1215,16 @@ export function ChitGroupDetailPage() {
                           <ChevronRight className="w-4 h-4 text-slate-400" />
                         )}
                         <div>
-                          <p className="text-sm font-medium text-slate-900">
-                            Month {row.monthNumber} · {formatMembershipLabel(row.membershipNumber)}{' '}
-                            — {row.winnerNames}
+                          <p className="text-sm font-medium text-slate-900 flex flex-wrap items-center gap-1.5">
+                            <span>
+                              Month {row.monthNumber} · {formatMembershipLabel(row.membershipNumber)}
+                            </span>
+                            {(row.isJoint || row.winnerCustomers.length === 2) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                                Joint · 50/50
+                              </span>
+                            )}
+                            <span>— {row.winnerNames}</span>
                           </p>
                           <p className="text-xs text-slate-500 mt-0.5">
                             Auction Date: {formatDate(row.auctionDate)} · {row.payouts.length}{' '}
@@ -974,6 +1239,15 @@ export function ChitGroupDetailPage() {
                           <span className="tabular-money font-medium text-slate-900">
                             {formatINR(row.cashInHand)}
                           </span>
+                          {(row.isJoint || row.winnerCustomers.length === 2) && (
+                            <span className="block text-[11px] text-blue-700 tabular-money">
+                              {formatINR(
+                                row.perMemberCashInHand ??
+                                  calculateMemberShare(row.cashInHand, true),
+                              )}{' '}
+                              each
+                            </span>
+                          )}
                         </div>
                         <div className="text-right">
                           <span className="text-xs text-slate-500 block">Paid</span>
@@ -1067,12 +1341,12 @@ export function ChitGroupDetailPage() {
         </div>
       )}
 
-      {/* Enroll Membership Slot Modal (Individual or Joint Max 2) */}
+      {/* Enroll Member Modal (Manual Slot 1..totalSlots, Individual or Joint / Shared 50-50) */}
       <Modal
         open={enrollOpen}
         onClose={() => setEnrollOpen(false)}
-        title="Enroll Membership Slot"
-        subtitle={`${g.name} · Counts as 1 membership slot even for joint memberships`}
+        title="Enroll Member"
+        subtitle={`${g.name} · ${g.filledSlots} / ${g.totalSlots} slots filled (shared joint slots count as 1 slot)`}
         maxWidth="lg"
       >
         <form onSubmit={handleEnrollSubmit} className="space-y-4">
@@ -1080,34 +1354,111 @@ export function ChitGroupDetailPage() {
             <NoticeBanner tone="error" message={enrollError} onDismiss={() => setEnrollError(null)} />
           )}
 
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
-            <button
-              type="button"
-              onClick={() => {
-                setIsJointEnroll(false);
-                setSecondaryCustomerId('');
-              }}
-              className={`py-2 text-xs font-medium rounded-md cursor-pointer ${
-                !isJointEnroll ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              Individual (1 Customer)
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsJointEnroll(true)}
-              className={`py-2 text-xs font-medium rounded-md cursor-pointer ${
-                isJointEnroll ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              Joint Slot (2 Customers Max)
-            </button>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Membership Type
+            </label>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => handleEnrollTypeChange(false)}
+                disabled={!hasEmptySlot}
+                className={`py-2 text-xs font-medium rounded-md cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                  !isJointEnroll ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                Individual (100% Share)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleEnrollTypeChange(true)}
+                className={`py-2 text-xs font-medium rounded-md cursor-pointer ${
+                  isJointEnroll ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                Joint / Shared (50-50)
+              </button>
+            </div>
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Slot Number (1 to {g.totalSlots})
+            </label>
+            <select
+              value={selectedSlotNumber}
+              onChange={(e) => {
+                setSelectedSlotNumber(Number(e.target.value));
+                setPrimaryCustomerId('');
+                setSecondaryCustomerId('');
+                setEnrollError(null);
+              }}
+              required
+              className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white tabular-nums"
+            >
+              {Array.from({ length: g.totalSlots }, (_, i) => i + 1).map((slotNum) => {
+                const existing = slotsByNumber.get(slotNum);
+                const labelBase = formatMembershipLabel(slotNum);
+                if (!existing) {
+                  return (
+                    <option key={slotNum} value={slotNum}>
+                      {labelBase} — Available
+                    </option>
+                  );
+                }
+                if (existing.status === 'Withdrawn') {
+                  return (
+                    <option key={slotNum} value={slotNum} disabled>
+                      {labelBase} — Withdrawn
+                    </option>
+                  );
+                }
+                const names = existing.customers.map((c) => c.fullName).join(' & ');
+                if (existing.customers.length >= 2) {
+                  return (
+                    <option key={slotNum} value={slotNum} disabled>
+                      {labelBase} — {names} (Full 2/2)
+                    </option>
+                  );
+                }
+                return (
+                  <option key={slotNum} value={slotNum} disabled={!isJointEnroll}>
+                    {labelBase} — {names}{' '}
+                    {isJointEnroll
+                      ? '(1/2 — Add 2nd co-member)'
+                      : '(Occupied — choose Joint to share)'}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          {isJoiningExistingSlot && selectedSlotExisting && (
+            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900 leading-relaxed">
+              Sharing <strong>{formatMembershipLabel(selectedSlotNumber)}</strong> (50/50 split) with{' '}
+              <strong>{selectedSlotExisting.customers[0]?.fullName}</strong>. Monthly installments
+              and any winning payout are split 50/50, and this slot still counts as 1 of{' '}
+              {g.totalSlots} total slots.
+            </div>
+          )}
+
+          {isJointEnroll && !isJoiningExistingSlot && (
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
+              Monthly installment and auction payout for{' '}
+              <strong className="text-slate-800">{formatMembershipLabel(selectedSlotNumber)}</strong>{' '}
+              will be split 50/50 between the 2 co-members while counting as 1 of {g.totalSlots}{' '}
+              slots. You can pair both members now or enroll the second co-member later.
+            </div>
+          )}
 
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="text-xs font-medium text-slate-700">
-                {isJointEnroll ? 'Primary Customer (1 of 2)' : 'Select Customer'}
+                {isJoiningExistingSlot
+                  ? 'Second Co-Member (2 of 2)'
+                  : isJointEnroll
+                    ? 'Primary Customer (1 of 2)'
+                    : 'Select Customer'}
               </label>
               <button
                 type="button"
@@ -1123,20 +1474,30 @@ export function ChitGroupDetailPage() {
               required
               className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
             >
-              <option value="">Choose an existing customer...</option>
-              {allCustomers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.fullName} — {c.phone}
-                </option>
-              ))}
+              <option value="">
+                {isJoiningExistingSlot
+                  ? 'Choose second co-member...'
+                  : 'Choose an existing customer...'}
+              </option>
+              {allCustomers
+                .filter(
+                  (c) =>
+                    !isJoiningExistingSlot ||
+                    !selectedSlotExisting?.customers.some((ec) => ec.customerId === c.id),
+                )
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.fullName} — {c.phone}
+                  </option>
+                ))}
             </select>
           </div>
 
-          {isJointEnroll && (
+          {isJointEnroll && !isJoiningExistingSlot && (
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-slate-700">
-                  Joint Co-Member (2 of 2)
+                  Joint Co-Member (2 of 2) — Optional
                 </label>
                 <button
                   type="button"
@@ -1151,10 +1512,9 @@ export function ChitGroupDetailPage() {
               <select
                 value={secondaryCustomerId}
                 onChange={(e) => setSecondaryCustomerId(e.target.value)}
-                required
                 className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
               >
-                <option value="">Choose second joint customer...</option>
+                <option value="">Add later (leave open for 2nd co-member)...</option>
                 {allCustomers
                   .filter((c) => c.id !== primaryCustomerId)
                   .map((c) => (
@@ -1212,39 +1572,46 @@ export function ChitGroupDetailPage() {
             </div>
           )}
 
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Joining Date</label>
-              <input
-                type="date"
-                value={joiningDate}
-                onChange={(e) => setJoiningDate(e.target.value)}
-                required
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-              <select
-                value={enrollStatus}
-                onChange={(e) => setEnrollStatus(e.target.value as MembershipStatus)}
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="Active">Active</option>
-                <option value="Pending">Pending</option>
-              </select>
-            </div>
-          </div>
+          {!isJoiningExistingSlot && (
+            <>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Joining Date
+                  </label>
+                  <input
+                    type="date"
+                    value={joiningDate}
+                    onChange={(e) => setJoiningDate(e.target.value)}
+                    required
+                    className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                  <input
+                    type="text"
+                    value="Active (Instant Join)"
+                    readOnly
+                    disabled
+                    className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-emerald-50 text-emerald-800 font-medium"
+                  />
+                </div>
+              </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Notes (Optional)</label>
-            <input
-              type="text"
-              value={enrollNotes}
-              onChange={(e) => setEnrollNotes(e.target.value)}
-              className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-            />
-          </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={enrollNotes}
+                  onChange={(e) => setEnrollNotes(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </>
+          )}
 
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
             <button
@@ -1259,7 +1626,11 @@ export function ChitGroupDetailPage() {
               disabled={enrollSaving}
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 cursor-pointer"
             >
-              {enrollSaving ? 'Enrolling...' : 'Enroll Membership Slot'}
+              {enrollSaving
+                ? 'Enrolling...'
+                : isJoiningExistingSlot
+                  ? `Add to ${formatMembershipLabel(selectedSlotNumber)}`
+                  : `Assign ${formatMembershipLabel(selectedSlotNumber)}`}
             </button>
           </div>
         </form>
@@ -1433,13 +1804,21 @@ export function ChitGroupDetailPage() {
 
       <FinalizeAuctionModal
         open={Boolean(finalizeAuction)}
-        onClose={() => setFinalizeAuction(null)}
+        onClose={() => {
+          setFinalizeAuction(null);
+          setFinalizeProofFile(null);
+        }}
         onFinalized={() => {
-          setSuccess('Auction finalized and calculation snapshot locked.');
+          setSuccess(
+            g.chitType === 'fixed'
+              ? 'Monthly fixed payout recorded and locked.'
+              : 'Auction finalized and calculation snapshot locked.',
+          );
           void loadDetail();
         }}
         auction={finalizeAuction}
         eligibleMemberships={eligibleWinners}
+        initialProofFile={finalizeProofFile}
       />
 
       {collections && (
@@ -1533,9 +1912,14 @@ function CollectionRowGroup({
           </button>
         </td>
         <td className="py-3.5 px-4">
-          <p className="font-medium text-slate-900">
-            {formatMembershipLabel(row.membershipNumber)} ·{' '}
-            {row.customers.map((c) => c.fullName).join(' & ')}
+          <p className="font-medium text-slate-900 flex flex-wrap items-center gap-1.5">
+            <span>{formatMembershipLabel(row.membershipNumber)}</span>
+            {row.isJoint && (
+              <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                Joint · 50/50
+              </span>
+            )}
+            <span>· {row.customers.map((c) => c.fullName).join(' & ')}</span>
           </p>
           <p className="text-xs text-slate-500 mt-0.5">
             {row.isJoint ? 'Joint Slot' : 'Individual'} · {row.payments.length} entr
@@ -1545,6 +1929,14 @@ function CollectionRowGroup({
         </td>
         <td className="py-3.5 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
           {formatINR(row.expectedAmount)}
+          {row.isJoint && (
+            <span className="block text-[11px] text-blue-700">
+              {formatINR(
+                row.perMemberExpectedAmount ?? calculateMemberShare(row.expectedAmount, true),
+              )}{' '}
+              each
+            </span>
+          )}
         </td>
         <td className="py-3.5 px-4 text-right tabular-money font-medium text-emerald-700 whitespace-nowrap">
           {formatINR(row.totalPaid)}

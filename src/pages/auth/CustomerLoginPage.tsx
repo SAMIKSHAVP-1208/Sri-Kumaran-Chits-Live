@@ -102,12 +102,12 @@ export function CustomerLoginPage() {
             <span>Customer Portal</span>
           </div>
           <h2 className="text-2xl font-semibold text-slate-900 tracking-tight">
-            {mode === 'signin' ? 'Member Sign In' : 'Request Portal Access'}
+            {mode === 'signin' ? 'Member Sign In' : 'Link Using Phone Number'}
           </h2>
           <p className="text-sm text-slate-500 mt-2 leading-relaxed">
             {mode === 'signin'
-              ? 'Sign in with your approved Google account to view your chit statements.'
-              : 'New customer accounts remain pending until verified and linked by an administrator.'}
+              ? 'Sign in with the Google email registered with Sri Kumaran Chits for instant access to your assigned chit groups.'
+              : 'Using a different Google email? Enter your registered mobile number to auto-link your member profile right away.'}
           </p>
 
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg mt-6">
@@ -137,7 +137,7 @@ export function CustomerLoginPage() {
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              New Registration
+              Match by Phone
             </button>
           </div>
 

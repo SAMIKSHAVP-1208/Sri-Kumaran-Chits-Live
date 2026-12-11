@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Clock, LogOut, RefreshCw } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
@@ -15,6 +15,12 @@ export function PendingApprovalPage() {
   const [message, setMessage] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const navigate = useNavigate();
 
+  useEffect(() => {
+    if (profile?.role === 'customer' && profile.status === 'active' && profile.customerId) {
+      navigate('/customer', { replace: true });
+    }
+  }, [profile, navigate]);
+
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !phone.trim()) {
@@ -24,14 +30,18 @@ export function PendingApprovalPage() {
     setSaving(true);
     setMessage(null);
     try {
-      await submitPendingDetails({
+      const updated = await submitPendingDetails({
         fullName: fullName.trim(),
         phone: phone.trim(),
         registrationNote: note.trim(),
       });
+      if (updated?.status === 'active' && updated.customerId) {
+        navigate('/customer', { replace: true });
+        return;
+      }
       setMessage({
         tone: 'success',
-        text: 'Your verification details have been saved for administrator review.',
+        text: 'No pre-registered member matched that email or phone yet. Your details are saved—once added by the administrator, refresh to enter automatically.',
       });
     } catch (err) {
       setMessage({
@@ -47,9 +57,6 @@ export function PendingApprovalPage() {
     setChecking(true);
     await refreshProfile();
     setChecking(false);
-    if (profile?.status === 'active' && profile.customerId) {
-      navigate('/customer', { replace: true });
-    }
   };
 
   const handleSignOut = async () => {
@@ -72,13 +79,13 @@ export function PendingApprovalPage() {
           <div className="flex items-center gap-2 text-amber-700 text-sm font-medium">
             <Clock className="w-4 h-4" />
             <span>
-              {profile?.status === 'suspended' ? 'Account Suspended' : 'Pending Admin Approval'}
+              {profile?.status === 'suspended' ? 'Account Suspended' : 'Member Record Not Matched Yet'}
             </span>
           </div>
           <p className="text-sm text-slate-600 mt-2 leading-relaxed">
             {profile?.status === 'suspended'
               ? 'Your customer portal login has been suspended. Please contact our office for assistance.'
-              : `Signed in as ${profile?.email ?? ''}. An administrator will verify your identity and link your login to your customer profile before you can view your chits.`}
+              : `Signed in as ${profile?.email ?? ''}. Enter the phone number registered with ${settings.businessName} below to link instantly, or ask the administrator to add your Google email to your member profile.`}
           </p>
         </div>
 

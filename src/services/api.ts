@@ -1,4 +1,5 @@
 import { authFetch } from '../lib/firebase';
+import type { ParsedAuctionProofResult } from '../types';
 
 export class ApiError extends Error {
   status: number;
@@ -93,3 +94,17 @@ export async function fetchProtectedFile(
     mimeType: blob.type || res.headers.get('content-type') || 'application/octet-stream',
   };
 }
+
+export async function parseAuctionProof(
+  auctionId: string,
+  file: File,
+): Promise<ParsedAuctionProofResult> {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await authFetch(`/api/admin/auctions/${auctionId}/parse-proof`, {
+    method: 'POST',
+    body: form,
+  });
+  return parseResponse<ParsedAuctionProofResult>(res);
+}
+

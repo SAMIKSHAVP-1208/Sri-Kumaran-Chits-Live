@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import multer from 'multer';
 import Decimal from 'decimal.js';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { Type } from '@google/genai';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   adminInvitations,
@@ -20,6 +21,7 @@ import {
 import { requireAdmin, requireAuth, requireOwner, type AuthRequest } from '../middleware/auth.ts';
 import {
   calculateAuction,
+  calculateMemberShare,
   calculatePaymentSummary,
   calculatePayoutSummary,
   generateMonthlySchedule,
@@ -28,12 +30,17 @@ import {
   sumMoney,
 } from '../utils/chitCalculations.ts';
 import { todayISO } from '../utils/formatters.ts';
+import { GEMINI_AUCTION_MODEL, getGeminiClient } from '../lib/gemini.ts';
+import type { ExtractedBidItem } from '../types/index.ts';
 import {
+  fuzzyMatchParticipantName,
   getMembershipCustomersMap,
   getOrCreateBusinessSettings,
   handleDbError,
   isValidUuid,
+  normalizePhoneDigits,
   recordAuditLog,
+  type MatchableSlotCandidate,
 } from './helpers.ts';
 
 const ALLOWED_UPLOAD_MIMES = new Set([
@@ -55,6 +62,84 @@ const upload = multer({
   },
 });
 
+const proofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const mime = (file.mimetype || '').toLowerCase();
+    const ext = file.originalname.toLowerCase().split('.').pop() ?? '';
+    const isImage = mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif'].includes(ext);
+    const isPdf = mime === 'application/pdf' || ext === 'pdf';
+    const isText = mime.startsWith('text/') || ext === 'txt';
+    if (isImage || isPdf || isText) {
+      cb(null, true);
+    } else {
+      cb(new Error('Upload a WhatsApp screenshot image, PDF document, or .txt chat export (up to 10 MB).'));
+    }
+  },
+});
+
+function parseExtractedBidsJson(raw: string | null | undefined): ExtractedBidItem[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ExtractedBidItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function autoLinkPendingProfilesToCustomer(
+  customer: { id: string; fullName: string; phone: string; email: string | null; isActive: boolean },
+  actor: AuthRequest['profile'],
+): Promise<number> {
+  if (!customer.isActive) return 0;
+  const cleanEmail = (customer.email ?? '').trim().toLowerCase();
+  const normPhone = normalizePhoneDigits(customer.phone);
+  if (!cleanEmail && !normPhone) return 0;
+
+  const pendingRows = await db
+    .select()
+    .from(profiles)
+    .where(
+      and(
+        eq(profiles.role, 'customer'),
+        eq(profiles.status, 'pending'),
+        isNull(profiles.customerId),
+      ),
+    );
+
+  const matching = pendingRows.filter((p) => {
+    const pEmail = (p.email ?? '').trim().toLowerCase();
+    const pPhone = normalizePhoneDigits(p.phone);
+    return (cleanEmail && pEmail === cleanEmail) || (normPhone && pPhone === normPhone);
+  });
+
+  for (const p of matching) {
+    await db
+      .update(profiles)
+      .set({
+        customerId: customer.id,
+        status: 'active',
+        role: 'customer',
+        fullName: customer.fullName || p.fullName,
+        phone: customer.phone || p.phone,
+        updatedAt: new Date(),
+      })
+      .where(eq(profiles.id, p.id));
+
+    await recordAuditLog({
+      actor,
+      action: 'AUTO_LINK_CUSTOMER',
+      entityType: 'profile',
+      entityId: p.id,
+      summary: `Automatically linked pending login ${p.email} to member "${customer.fullName}".`,
+    });
+  }
+
+  return matching.length;
+}
+
 const router = Router();
 router.use(requireAuth, requireAdmin);
 
@@ -63,26 +148,37 @@ function formatAuctionWithGroup(
   g: typeof chitGroups.$inferSelect,
   winningMembershipNumber: number | null,
 ) {
+  const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
+  const slotsCount = a.status === 'Finalized' && a.totalSlotsSnapshot ? a.totalSlotsSnapshot : g.totalSlots;
   const preview =
     a.status === 'Finalized' && a.monthlyPayPerSlot !== null && a.cashInHand !== null
       ? {
           interestAmount: a.interestAmount ?? '0.00',
-          discountMultiplier: a.isSpecialMonth
-            ? 0
-            : (a.totalSlotsSnapshot ?? g.totalSlots) - a.monthNumber + 1,
+          discountMultiplier:
+            chitType === 'fixed' || a.isSpecialMonth || a.winningBidAmount !== null
+              ? 0
+              : slotsCount - a.monthNumber + 1,
           discountAmount: a.discountAmount ?? '0.00',
+          dividendPerSlot:
+            slotsCount > 0
+              ? new Decimal(a.discountAmount ?? '0')
+                  .div(slotsCount)
+                  .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+                  .toFixed(2)
+              : '0.00',
           afterDiscountAmount: a.afterDiscountAmount ?? a.chitAmountSnapshot ?? g.chitAmount,
           monthlyPayPerSlot: a.monthlyPayPerSlot,
           ownerCommission: a.ownerCommission ?? '0.00',
           cashInHand: a.cashInHand,
           isSpecialMonth: a.isSpecialMonth,
-          specialMonthReason: a.isSpecialMonth
-            ? a.monthNumber === 2 && (a.durationMonthsSnapshot ?? g.durationMonths) === 2
-              ? 'Second & Final Month (Special Rule)'
-              : a.monthNumber === 2
-                ? 'Second Month (Special Rule)'
-                : 'Final Month (Special Rule)'
-            : null,
+          specialMonthReason:
+            chitType === 'fixed' || !a.isSpecialMonth
+              ? null
+              : a.monthNumber === 2 && (a.durationMonthsSnapshot ?? g.durationMonths) === 2
+                ? 'Second & Final Month (Special Rule)'
+                : a.monthNumber === 2
+                  ? 'Second Month (Special Rule)'
+                  : 'Final Month (Special Rule)',
         }
       : calculateAuction({
           chitAmount: g.chitAmount,
@@ -90,14 +186,16 @@ function formatAuctionWithGroup(
           durationMonths: g.durationMonths,
           monthNumber: a.monthNumber,
           ownerCommission: g.ownerCommission,
+          chitType,
         });
 
   return {
     id: a.id,
     chitGroupId: a.chitGroupId,
     chitGroupName: g.name,
+    chitType,
     chitAmount: a.status === 'Finalized' && a.chitAmountSnapshot ? a.chitAmountSnapshot : g.chitAmount,
-    totalSlots: a.status === 'Finalized' && a.totalSlotsSnapshot ? a.totalSlotsSnapshot : g.totalSlots,
+    totalSlots: slotsCount,
     durationMonths:
       a.status === 'Finalized' && a.durationMonthsSnapshot
         ? a.durationMonthsSnapshot
@@ -105,7 +203,9 @@ function formatAuctionWithGroup(
     configuredCommission:
       a.status === 'Finalized' && a.ownerCommission !== null
         ? a.ownerCommission
-        : g.ownerCommission,
+        : chitType === 'fixed'
+          ? '0.00'
+          : g.ownerCommission,
     monthNumber: a.monthNumber,
     scheduledDate: a.scheduledDate,
     dueDate: a.dueDate,
@@ -114,7 +214,7 @@ function formatAuctionWithGroup(
     winningMembershipId: a.winningMembershipId,
     winningMembershipNumber,
     winningCustomersSnapshot: a.winningCustomersSnapshot,
-    isSpecialMonth: a.isSpecialMonth,
+    isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
     chitAmountSnapshot: a.chitAmountSnapshot,
     totalSlotsSnapshot: a.totalSlotsSnapshot,
     durationMonthsSnapshot: a.durationMonthsSnapshot,
@@ -125,6 +225,8 @@ function formatAuctionWithGroup(
     monthlyPayPerSlot: a.monthlyPayPerSlot,
     ownerCommission: a.ownerCommission,
     cashInHand: a.cashInHand,
+    winningBidAmount: a.winningBidAmount,
+    extractedBids: parseExtractedBidsJson(a.extractedBidsJson),
     remarks: a.remarks,
     finalizedAt: a.finalizedAt ? a.finalizedAt.toISOString() : null,
     preview,
@@ -216,21 +318,24 @@ router.get('/dashboard', async (_req: AuthRequest, res) => {
       .slice(0, 6)
       .map((a) => {
         const g = groupMap.get(a.chitGroupId)!;
+        const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
         const preview = calculateAuction({
           chitAmount: g.chitAmount,
           totalSlots: g.totalSlots,
           durationMonths: g.durationMonths,
           monthNumber: a.monthNumber,
           ownerCommission: g.ownerCommission,
+          chitType,
         });
         return {
           id: a.id,
           chitGroupId: g.id,
           chitGroupName: g.name,
+          chitType,
           monthNumber: a.monthNumber,
           durationMonths: g.durationMonths,
           scheduledDate: a.scheduledDate,
-          isSpecialMonth: a.isSpecialMonth,
+          isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
           monthlyPayPerSlot: preview.monthlyPayPerSlot,
           cashInHand: preview.cashInHand,
         };
@@ -280,6 +385,7 @@ router.get('/dashboard', async (_req: AuthRequest, res) => {
       return {
         id: g.id,
         name: g.name,
+        chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
         chitAmount: g.chitAmount,
         durationMonths: g.durationMonths,
         totalSlots: g.totalSlots,
@@ -374,6 +480,7 @@ router.get('/chit-groups', async (req: AuthRequest, res) => {
         auctionDay: g.auctionDay,
         ownerCommission: g.ownerCommission,
         interestRate: g.interestRate,
+        chitType: g.chitType === 'fixed' ? 'fixed' : 'auction',
         status: g.status,
         isArchived: g.isArchived,
         notes: g.notes,
@@ -402,10 +509,13 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
     const startDate = String(body.startDate ?? '').trim();
     const monthlyDueDay = Number(body.monthlyDueDay);
     const auctionDay = Number(body.auctionDay);
+    const chitType = body.chitType === 'fixed' ? 'fixed' : 'auction';
     const ownerCommissionRaw =
-      body.ownerCommission !== undefined && body.ownerCommission !== ''
-        ? String(body.ownerCommission).trim()
-        : '2000';
+      chitType === 'fixed'
+        ? '0'
+        : body.ownerCommission !== undefined && body.ownerCommission !== ''
+          ? String(body.ownerCommission).trim()
+          : '2000';
     const status = String(body.status ?? 'Upcoming');
     const notes = String(body.notes ?? '').trim();
 
@@ -465,7 +575,13 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
       return;
     }
 
-    const scheduleRows = generateMonthlySchedule(startDate, durationMonths, auctionDay, monthlyDueDay);
+    const scheduleRows = generateMonthlySchedule(
+      startDate,
+      durationMonths,
+      auctionDay,
+      monthlyDueDay,
+      chitType,
+    );
 
     const created = await db.transaction(async (tx) => {
       const [group] = await tx
@@ -478,8 +594,9 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
           startDate,
           monthlyDueDay,
           auctionDay,
-          ownerCommission: commissionDec.toFixed(2),
-          interestRate: GLOBAL_INTEREST_RATE_STR, // Globally fixed at 1.4%
+          ownerCommission: chitType === 'fixed' ? '0.00' : commissionDec.toFixed(2),
+          interestRate: chitType === 'fixed' ? '0.00' : GLOBAL_INTEREST_RATE_STR,
+          chitType,
           status,
           notes,
           createdBy: req.profile!.id,
@@ -505,9 +622,10 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
       action: 'CREATE_CHIT_GROUP',
       entityType: 'chit_group',
       entityId: created.id,
-      summary: `Created chit group "${created.name}" with ${durationMonths} monthly auction slots.`,
+      summary: `Created ${chitType === 'fixed' ? 'fixed payment' : 'auction-based'} chit group "${created.name}" with ${durationMonths} monthly slots.`,
       details: {
         name: created.name,
+        chitType,
         chitAmount: created.chitAmount,
         durationMonths,
         totalSlots,
@@ -699,7 +817,9 @@ router.get('/chit-groups/:id', async (req: AuthRequest, res) => {
             linkedCustomers.map((c) => c.fullName).join(' & ') ||
             'Winner',
           winnerCustomers: linkedCustomers,
+          isJoint: linkedCustomers.length === 2,
           cashInHand: summary.cashInHand,
+          perMemberCashInHand: calculateMemberShare(summary.cashInHand, linkedCustomers.length === 2),
           totalPaid: summary.totalPaid,
           remainingBalance: summary.remainingBalance,
           excessAmount: summary.excessAmount,
@@ -720,6 +840,7 @@ router.get('/chit-groups/:id', async (req: AuthRequest, res) => {
         auctionDay: group.auctionDay,
         ownerCommission: group.ownerCommission,
         interestRate: group.interestRate,
+        chitType: group.chitType === 'fixed' ? 'fixed' : 'auction',
         status: group.status,
         isArchived: group.isArchived,
         notes: group.notes,
@@ -772,13 +893,18 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
         .from(auctions)
         .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Finalized'))),
       db
-        .select({ count: sql<number>`count(*)::int` })
+        .select({
+          count: sql<number>`count(*)::int`,
+          maxSlot: sql<number>`coalesce(max(${memberships.membershipNumber}), 0)::int`,
+        })
         .from(memberships)
         .where(and(eq(memberships.chitGroupId, groupId), sql`${memberships.status} != 'Withdrawn'`)),
     ]);
 
     const hasFinalized = (finalizedRow[0]?.count ?? 0) > 0;
     const filledSlots = membershipCountRow[0]?.count ?? 0;
+    const maxAssignedSlot = membershipCountRow[0]?.maxSlot ?? 0;
+    const minRequiredSlots = Math.max(filledSlots, maxAssignedSlot, 1);
 
     let totalSlots = existing.totalSlots;
     if (body.totalSlots !== undefined && Number(body.totalSlots) !== existing.totalSlots) {
@@ -789,9 +915,12 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
         });
         return;
       }
-      if (!Number.isInteger(requested) || requested < filledSlots || requested < 1) {
+      if (!Number.isInteger(requested) || requested < minRequiredSlots) {
         res.status(400).json({
-          error: `Total slots must be at least the ${filledSlots} currently enrolled slot(s).`,
+          error:
+            maxAssignedSlot > filledSlots
+              ? `Total slots cannot be less than the highest assigned slot number (Slot #${maxAssignedSlot}).`
+              : `Total slots must be at least the ${filledSlots} currently enrolled slot(s).`,
         });
         return;
       }
@@ -814,11 +943,26 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
       chitAmount = amtDec.toFixed(2);
     }
 
+    const existingType: 'auction' | 'fixed' = existing.chitType === 'fixed' ? 'fixed' : 'auction';
+    let chitType: 'auction' | 'fixed' = existingType;
+    if (body.chitType === 'auction' || body.chitType === 'fixed') {
+      if (body.chitType !== existingType && hasFinalized) {
+        res.status(409).json({
+          error: 'Chit type cannot be changed after a month has been finalized.',
+        });
+        return;
+      }
+      chitType = body.chitType;
+    }
+
+    const effectiveCommission = chitType === 'fixed' ? '0.00' : ownerCommission;
+    const effectiveInterestRate = chitType === 'fixed' ? '0.00' : GLOBAL_INTEREST_RATE_STR;
+
     if (!name || name.length < 2) {
       res.status(400).json({ error: 'Chit name is required.' });
       return;
     }
-    if (new Decimal(ownerCommission).lt(0)) {
+    if (new Decimal(effectiveCommission).lt(0)) {
       res.status(400).json({ error: 'Owner commission cannot be negative.' });
       return;
     }
@@ -827,26 +971,48 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
       return;
     }
     if (!Number.isInteger(auctionDay) || auctionDay < 1 || auctionDay > 28) {
-      res.status(400).json({ error: 'Auction day must be between 1 and 28.' });
+      res.status(400).json({ error: 'Auction / payout day must be between 1 and 28.' });
       return;
     }
 
-    // Notice: interestRate remains locked at 1.40% and finalized auction snapshots are never altered.
-    const [updated] = await db
-      .update(chitGroups)
-      .set({
-        name,
-        chitAmount,
-        totalSlots,
-        monthlyDueDay,
-        auctionDay,
-        ownerCommission,
-        status,
-        notes,
-        updatedAt: new Date(),
-      })
-      .where(eq(chitGroups.id, groupId))
-      .returning();
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(chitGroups)
+        .set({
+          name,
+          chitAmount,
+          totalSlots,
+          monthlyDueDay,
+          auctionDay,
+          chitType,
+          ownerCommission: effectiveCommission,
+          interestRate: effectiveInterestRate,
+          status,
+          notes,
+          updatedAt: new Date(),
+        })
+        .where(eq(chitGroups.id, groupId))
+        .returning();
+
+      if (chitType !== existingType) {
+        const scheduledRows = await tx
+          .select({ id: auctions.id, monthNumber: auctions.monthNumber })
+          .from(auctions)
+          .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Scheduled')));
+        for (const sRow of scheduledRows) {
+          const isSpecial =
+            chitType === 'fixed'
+              ? false
+              : sRow.monthNumber === 2 || sRow.monthNumber === existing.durationMonths;
+          await tx
+            .update(auctions)
+            .set({ isSpecialMonth: isSpecial, updatedAt: new Date() })
+            .where(eq(auctions.id, sRow.id));
+        }
+      }
+
+      return row;
+    });
 
     await recordAuditLog({
       actor: req.profile,
@@ -1055,6 +1221,8 @@ router.post('/customers', async (req: AuthRequest, res) => {
       })
       .returning();
 
+    const autoLinkedCount = await autoLinkPendingProfilesToCustomer(created, req.profile);
+
     await recordAuditLog({
       actor: req.profile,
       action: 'CREATE_CUSTOMER',
@@ -1063,7 +1231,7 @@ router.post('/customers', async (req: AuthRequest, res) => {
       summary: `Added customer "${created.fullName}" (${created.phone}).`,
     });
 
-    res.status(201).json({ customer: created });
+    res.status(201).json({ customer: created, autoLinkedCount });
   } catch (error) {
     handleDbError(res, error, 'Unable to create customer.');
   }
@@ -1195,6 +1363,8 @@ router.put('/customers/:id', async (req: AuthRequest, res) => {
       return;
     }
 
+    const autoLinkedCount = await autoLinkPendingProfilesToCustomer(updated, req.profile);
+
     await recordAuditLog({
       actor: req.profile,
       action: 'UPDATE_CUSTOMER',
@@ -1203,7 +1373,7 @@ router.put('/customers/:id', async (req: AuthRequest, res) => {
       summary: `Updated customer details for "${updated.fullName}".`,
     });
 
-    res.json({ customer: updated });
+    res.json({ customer: updated, autoLinkedCount });
   } catch (error) {
     handleDbError(res, error, 'Unable to update customer.');
   }
@@ -1397,6 +1567,9 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
 
     const body = req.body as {
       customerIds?: string[];
+      slotNumber?: number | string;
+      membershipNumber?: number | string;
+      membershipType?: 'individual' | 'joint';
       joiningDate?: string;
       status?: string;
       notes?: string;
@@ -1426,10 +1599,30 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
       }
     }
 
-    const joiningDate = body.joiningDate && /^\d{4}-\d{2}-\d{2}$/.test(body.joiningDate)
-      ? body.joiningDate
-      : todayISO();
-    const status = body.status ?? 'Active';
+    const membershipType: 'individual' | 'joint' =
+      body.membershipType === 'joint' || rawIds.length === 2 ? 'joint' : 'individual';
+
+    if (body.membershipType === 'individual' && rawIds.length > 1) {
+      res.status(400).json({
+        error: 'An Individual membership slot can only have one customer.',
+      });
+      return;
+    }
+
+    const rawSlot = body.slotNumber ?? body.membershipNumber;
+    const hasExplicitSlot = rawSlot !== undefined && rawSlot !== null && String(rawSlot).trim() !== '';
+    const requestedSlot = hasExplicitSlot ? Number(rawSlot) : null;
+    if (hasExplicitSlot && (!Number.isInteger(requestedSlot) || (requestedSlot ?? 0) < 1)) {
+      res.status(400).json({ error: 'Please select a valid slot number.' });
+      return;
+    }
+
+    const joiningDate =
+      body.joiningDate && /^\d{4}-\d{2}-\d{2}$/.test(body.joiningDate)
+        ? body.joiningDate
+        : todayISO();
+    // New enrollments activate immediately with no pending approval step
+    const status = body.status === 'Completed' || body.status === 'Withdrawn' ? body.status : 'Active';
     const notes = String(body.notes ?? '').trim();
 
     const created = await db.transaction(async (tx) => {
@@ -1443,19 +1636,39 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
         throw new Error('NOT_FOUND:Chit group not found.');
       }
 
+      if (requestedSlot !== null && requestedSlot > groupRow.total_slots) {
+        throw new Error(
+          `VALIDATION:Slot number must be between 1 and ${groupRow.total_slots} for "${groupRow.name}".`,
+        );
+      }
+
       const existingMemberships = await tx
         .select({
+          id: memberships.id,
+          chitGroupId: memberships.chitGroupId,
           membershipNumber: memberships.membershipNumber,
+          joiningDate: memberships.joiningDate,
           status: memberships.status,
+          notes: memberships.notes,
         })
         .from(memberships)
         .where(eq(memberships.chitGroupId, groupId));
 
-      const occupiedSlots = existingMemberships.filter((m) => m.status !== 'Withdrawn').length;
-      if (occupiedSlots >= groupRow.total_slots) {
-        throw new Error(
-          `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
-        );
+      const bySlotNumber = new Map(existingMemberships.map((m) => [m.membershipNumber, m]));
+
+      let chosenSlotNumber = requestedSlot;
+      if (chosenSlotNumber === null) {
+        for (let n = 1; n <= groupRow.total_slots; n++) {
+          if (!bySlotNumber.has(n)) {
+            chosenSlotNumber = n;
+            break;
+          }
+        }
+        if (chosenSlotNumber === null) {
+          throw new Error(
+            `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
+          );
+        }
       }
 
       const custRows = await tx
@@ -1472,14 +1685,74 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
         );
       }
 
-      const maxNum = existingMemberships.reduce((acc, m) => Math.max(acc, m.membershipNumber), 0);
-      const nextNumber = maxNum + 1;
+      const orderedNames = rawIds
+        .map((id) => custRows.find((c) => c.id === id)?.fullName ?? '')
+        .filter(Boolean);
+
+      const existingSlot = bySlotNumber.get(chosenSlotNumber);
+      if (existingSlot) {
+        if (existingSlot.status === 'Withdrawn') {
+          throw new Error(
+            `CONFLICT:Slot #${chosenSlotNumber} belongs to a withdrawn membership. Reactivate that slot or choose another slot number.`,
+          );
+        }
+
+        const existingLinks = await tx
+          .select()
+          .from(membershipCustomers)
+          .where(eq(membershipCustomers.membershipId, existingSlot.id));
+
+        if (existingLinks.length >= MAX_CUSTOMERS_PER_SLOT) {
+          throw new Error(
+            `CONFLICT:Slot #${chosenSlotNumber} already has the maximum of 2 joint members.`,
+          );
+        }
+        if (membershipType !== 'joint') {
+          throw new Error(
+            `CONFLICT:Slot #${chosenSlotNumber} is already assigned. Choose "Joint / Shared (50-50)" to add a second co-member to this slot.`,
+          );
+        }
+        if (rawIds.length !== 1) {
+          throw new Error(
+            `VALIDATION:Slot #${chosenSlotNumber} already has 1 member. Select 1 additional co-member to share this slot.`,
+          );
+        }
+        if (existingLinks.some((l) => l.customerId === rawIds[0])) {
+          throw new Error(
+            `CONFLICT:"${orderedNames[0]}" is already assigned to Slot #${chosenSlotNumber}.`,
+          );
+        }
+
+        const takenPositions = new Set(existingLinks.map((l) => l.slotPosition));
+        const nextPosition = takenPositions.has(1) ? 2 : 1;
+
+        await tx.insert(membershipCustomers).values({
+          membershipId: existingSlot.id,
+          customerId: rawIds[0],
+          slotPosition: nextPosition,
+          isPrimary: existingLinks.length === 0,
+        });
+
+        return {
+          membership: existingSlot,
+          groupName: groupRow.name,
+          orderedNames,
+          joinedExisting: true,
+        };
+      }
+
+      const occupiedSlots = existingMemberships.filter((m) => m.status !== 'Withdrawn').length;
+      if (occupiedSlots >= groupRow.total_slots) {
+        throw new Error(
+          `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
+        );
+      }
 
       const [membership] = await tx
         .insert(memberships)
         .values({
           chitGroupId: groupId,
-          membershipNumber: nextNumber,
+          membershipNumber: chosenSlotNumber,
           joiningDate,
           status,
           notes,
@@ -1495,22 +1768,28 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
         })),
       );
 
-      const orderedNames = rawIds
-        .map((id) => custRows.find((c) => c.id === id)?.fullName ?? '')
-        .filter(Boolean);
-
-      return { membership, groupName: groupRow.name, orderedNames };
+      return {
+        membership,
+        groupName: groupRow.name,
+        orderedNames,
+        joinedExisting: false,
+      };
     });
 
     await recordAuditLog({
       actor: req.profile,
-      action: 'CREATE_MEMBERSHIP',
+      action: created.joinedExisting ? 'ADD_JOINT_CUSTOMER' : 'CREATE_MEMBERSHIP',
       entityType: 'membership',
       entityId: created.membership.id,
-      summary: `Enrolled ${created.orderedNames.join(' & ')} (${rawIds.length === 2 ? 'Joint' : 'Individual'}) into "${created.groupName}" as Member #${created.membership.membershipNumber}.`,
+      summary: created.joinedExisting
+        ? `Added joint co-member "${created.orderedNames[0]}" to "${created.groupName}" Slot #${created.membership.membershipNumber} (50/50 split).`
+        : `Enrolled ${created.orderedNames.join(' & ')} (${rawIds.length === 2 ? 'Joint 50/50' : 'Individual'}) into "${created.groupName}" at Slot #${created.membership.membershipNumber}.`,
     });
 
-    res.status(201).json({ membership: created.membership });
+    res.status(201).json({
+      membership: created.membership,
+      joinedExisting: created.joinedExisting,
+    });
   } catch (error) {
     if (error instanceof Error) {
       if (error.message.startsWith('NOT_FOUND:')) {
@@ -1714,7 +1993,13 @@ router.put('/memberships/:id', async (req: AuthRequest, res) => {
       res.status(400).json({ error: 'Invalid membership reference.' });
       return;
     }
-    const body = req.body as { status?: string; joiningDate?: string; notes?: string };
+    const body = req.body as {
+      status?: string;
+      joiningDate?: string;
+      notes?: string;
+      slotNumber?: number | string;
+      membershipNumber?: number | string;
+    };
     const [existing] = await db
       .select()
       .from(memberships)
@@ -1731,9 +2016,28 @@ router.put('/memberships/:id', async (req: AuthRequest, res) => {
       return;
     }
 
+    let nextSlotNumber = existing.membershipNumber;
+    const rawSlot = body.slotNumber ?? body.membershipNumber;
+    if (rawSlot !== undefined && rawSlot !== null && String(rawSlot).trim() !== '') {
+      const parsed = Number(rawSlot);
+      const [group] = await db
+        .select({ totalSlots: chitGroups.totalSlots })
+        .from(chitGroups)
+        .where(eq(chitGroups.id, existing.chitGroupId))
+        .limit(1);
+      if (!Number.isInteger(parsed) || parsed < 1 || (group && parsed > group.totalSlots)) {
+        res.status(400).json({
+          error: `Slot number must be between 1 and ${group?.totalSlots ?? 1}.`,
+        });
+        return;
+      }
+      nextSlotNumber = parsed;
+    }
+
     const [updated] = await db
       .update(memberships)
       .set({
+        membershipNumber: nextSlotNumber,
         status: nextStatus,
         joiningDate: body.joiningDate ?? existing.joiningDate,
         notes: body.notes !== undefined ? body.notes.trim() : existing.notes,
@@ -1747,7 +2051,7 @@ router.put('/memberships/:id', async (req: AuthRequest, res) => {
       action: 'UPDATE_MEMBERSHIP',
       entityType: 'membership',
       entityId: updated.id,
-      summary: `Updated Member #${updated.membershipNumber} status to ${updated.status}.`,
+      summary: `Updated Slot #${updated.membershipNumber} status to ${updated.status}.`,
     });
 
     res.json({ membership: updated });
@@ -1847,6 +2151,363 @@ router.put('/auctions/:id/schedule', async (req: AuthRequest, res) => {
   }
 });
 
+router.post(
+  '/auctions/:id/parse-proof',
+  (req, res, next) => {
+    proofUpload.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to accept uploaded file.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next();
+    });
+  },
+  async (req: AuthRequest, res) => {
+    try {
+      const auctionId = String(req.params['id'] ?? '');
+      if (!isValidUuid(auctionId)) {
+        res.status(400).json({ error: 'Invalid auction reference.' });
+        return;
+      }
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select an image, PDF, or text file to upload.' });
+        return;
+      }
+
+      const [auction] = await db.select().from(auctions).where(eq(auctions.id, auctionId)).limit(1);
+      if (!auction) {
+        res.status(404).json({ error: 'Auction record not found.' });
+        return;
+      }
+
+      const [group] = await db
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.id, auction.chitGroupId))
+        .limit(1);
+      if (!group) {
+        res.status(404).json({ error: 'Chit group not found.' });
+        return;
+      }
+      if (group.chitType === 'fixed') {
+        res.status(400).json({
+          error: 'Auction proof extraction is only available for Auction-Based chit groups.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Gemini AI is not configured on this server. Set the GEMINI_API_KEY environment variable and restart to enable WhatsApp auction proof auto-fill.',
+        });
+        return;
+      }
+
+      const [groupMemberships, finalizedGroupAuctions] = await Promise.all([
+        db
+          .select()
+          .from(memberships)
+          .where(and(eq(memberships.chitGroupId, group.id), sql`${memberships.status} != 'Withdrawn'`))
+          .orderBy(asc(memberships.membershipNumber)),
+        db
+          .select({ winningMembershipId: auctions.winningMembershipId })
+          .from(auctions)
+          .where(and(eq(auctions.chitGroupId, group.id), eq(auctions.status, 'Finalized'))),
+      ]);
+
+      const wonSet = new Set(
+        finalizedGroupAuctions
+          .map((f) => f.winningMembershipId)
+          .filter((id): id is string => Boolean(id)),
+      );
+      const mcMap = await getMembershipCustomersMap(groupMemberships.map((m) => m.id));
+
+      const candidates: MatchableSlotCandidate[] = groupMemberships.map((m) => {
+        const linked = mcMap.get(m.id) ?? [];
+        return {
+          membershipId: m.id,
+          slotNumber: m.membershipNumber,
+          alreadyWon: wonSet.has(m.id),
+          isJoint: linked.length === 2,
+          customers: linked.map((c) => ({
+            customerId: c.customerId,
+            fullName: c.fullName,
+            phone: c.phone,
+          })),
+        };
+      });
+
+      const rosterLines = candidates
+        .map((c) => {
+          const names = c.customers
+            .map((m) => `${m.fullName} (phone ending ${m.phone.replace(/\D/g, '').slice(-4) || 'N/A'})`)
+            .join(' & ');
+          return `Slot #${c.slotNumber}: ${names}${c.alreadyWon ? ' [Already won earlier month]' : ''}`;
+        })
+        .join('\n');
+
+      const chitAmountNum = Number(group.chitAmount);
+      const instruction = `You extract monthly chit fund auction bids from WhatsApp screenshots, PDFs, or chat export text files for Sri Kumaran Chits.
+Rules:
+1. Extract every bid made by a participant, including repeated higher/lower counter-bids in chronological order. If a message contains Indian number shorthand (e.g., "25k" = 25000, "1.8L" = 180000, "28,500" = 28500), convert to a plain numeric INR value.
+2. Classify bidMode:
+   - "discount" if participants are bidding the discount/forgone amount (typically well below the total chit amount, e.g., 5,000 to 60,000 on a 2,00,000 chit — highest discountAmount wins).
+   - "payout" if participants are bidding the payout amount they are willing to take home (typically close to the total chit amount, e.g., 1,60,000 to 1,98,000 on a 2,00,000 chit — lowest rawAmount wins, and discountAmount = totalChitAmount - rawAmount).
+3. For each bid, set participantName to the sender or bidder name exactly as it appears in the file. If they likely correspond to one of the enrolled slots listed in the prompt (accounting for nicknames, initials, typos, or phone numbers), also set suggestedSlotNumber to that integer slot number; otherwise omit it or use 0.
+4. Set winningBidIndex to the 0-based index of the winning bid in the bids array.
+5. Ignore casual chatter, timestamps-only lines, emojis, or unrelated numbers that are not bids. If no bids appear in the file, return an empty bids array and explain briefly in notes.`;
+
+      const contextText = `Chit Group: ${group.name}
+Total Chit Amount (INR): ${chitAmountNum}
+Month Number: ${auction.monthNumber} of ${group.durationMonths}
+Total Slots: ${group.totalSlots}
+
+Enrolled Members Roster:
+${rosterLines || '(No enrolled members yet)'}
+
+Extract all participant names and bid amounts from the attached WhatsApp auction proof and return structured JSON.`;
+
+      const mime = (file.mimetype || '').toLowerCase();
+      const ext = file.originalname.toLowerCase().split('.').pop() ?? '';
+      const isText = mime.startsWith('text/') || ext === 'txt';
+
+      const parts: Array<
+        { text: string } | { inlineData: { mimeType: string; data: string } }
+      > = [];
+
+      if (isText) {
+        const rawChat = file.buffer.toString('utf-8').slice(0, 120_000);
+        parts.push({
+          text: `${contextText}\n\n--- WHATSAPP CHAT EXPORT (${file.originalname}) ---\n${rawChat}`,
+        });
+      } else {
+        const resolvedMime =
+          mime && mime !== 'application/octet-stream'
+            ? mime
+            : ext === 'pdf'
+              ? 'application/pdf'
+              : ext === 'png'
+                ? 'image/png'
+                : ext === 'webp'
+                  ? 'image/webp'
+                  : 'image/jpeg';
+        parts.push({ text: contextText });
+        parts.push({
+          inlineData: {
+            mimeType: resolvedMime,
+            data: file.buffer.toString('base64'),
+          },
+        });
+      }
+
+      const response = await ai.models.generateContent({
+        model: GEMINI_AUCTION_MODEL,
+        contents: { parts },
+        config: {
+          systemInstruction: instruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              bidMode: {
+                type: Type.STRING,
+                enum: ['discount', 'payout'],
+              },
+              notes: {
+                type: Type.STRING,
+              },
+              winningBidIndex: {
+                type: Type.INTEGER,
+              },
+              bids: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    participantName: { type: Type.STRING },
+                    rawAmount: { type: Type.NUMBER },
+                    discountAmount: { type: Type.NUMBER },
+                    rawLine: { type: Type.STRING },
+                    suggestedSlotNumber: { type: Type.INTEGER },
+                  },
+                  required: ['participantName', 'rawAmount'],
+                },
+              },
+            },
+            required: ['bidMode', 'bids'],
+          },
+        },
+      });
+
+      const responseText = response.text?.trim();
+      if (!responseText) {
+        res.status(502).json({
+          error: 'Could not extract any data from the uploaded file. Try a clearer image, PDF, or text export.',
+        });
+        return;
+      }
+
+      let parsed: {
+        bidMode?: 'discount' | 'payout';
+        notes?: string;
+        winningBidIndex?: number;
+        bids?: Array<{
+          participantName?: string;
+          rawAmount?: number;
+          discountAmount?: number;
+          rawLine?: string;
+          suggestedSlotNumber?: number;
+        }>;
+      };
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        res.status(502).json({
+          error: 'The AI response could not be read cleanly. Please try uploading the file again.',
+        });
+        return;
+      }
+
+      const bidMode: 'discount' | 'payout' = parsed.bidMode === 'payout' ? 'payout' : 'discount';
+      const rawBids = Array.isArray(parsed.bids) ? parsed.bids : [];
+
+      const matchedBids: ExtractedBidItem[] = rawBids
+        .filter((b) => b && typeof b.participantName === 'string' && b.participantName.trim() && Number.isFinite(Number(b.rawAmount)) && Number(b.rawAmount) >= 0)
+        .map((b) => {
+          const rawAmount = Number(Number(b.rawAmount).toFixed(2));
+          let discountAmount = Number.isFinite(Number(b.discountAmount))
+            ? Number(Number(b.discountAmount).toFixed(2))
+            : bidMode === 'payout'
+              ? Number(Math.max(0, chitAmountNum - rawAmount).toFixed(2))
+              : rawAmount;
+          if (bidMode === 'payout' && rawAmount <= chitAmountNum && Math.abs(discountAmount - rawAmount) < 1) {
+            discountAmount = Number(Math.max(0, chitAmountNum - rawAmount).toFixed(2));
+          }
+          const suggestedSlot =
+            Number.isInteger(b.suggestedSlotNumber) && (b.suggestedSlotNumber ?? 0) > 0
+              ? Number(b.suggestedSlotNumber)
+              : null;
+          const match = fuzzyMatchParticipantName(b.participantName!.trim(), candidates, suggestedSlot);
+          return {
+            participantName: b.participantName!.trim(),
+            rawAmount,
+            discountAmount,
+            rawLine: typeof b.rawLine === 'string' ? b.rawLine.trim().slice(0, 200) : undefined,
+            matchedMembershipId: match.matchedMembershipId,
+            matchedSlotNumber: match.matchedSlotNumber,
+            matchedMemberName: match.matchedMemberName,
+            confidence: match.confidence,
+            score: match.score,
+            alreadyWon: match.alreadyWon,
+            isJoint: match.isJoint,
+          };
+        });
+
+      let winningBidIndex = -1;
+      if (matchedBids.length > 0) {
+        if (
+          Number.isInteger(parsed.winningBidIndex) &&
+          (parsed.winningBidIndex as number) >= 0 &&
+          (parsed.winningBidIndex as number) < matchedBids.length
+        ) {
+          winningBidIndex = parsed.winningBidIndex as number;
+        } else {
+          // Pick highest valid discountAmount (< chitAmount), breaking ties toward later entry
+          let bestIdx = 0;
+          for (let i = 1; i < matchedBids.length; i++) {
+            const cur = matchedBids[i].discountAmount;
+            const prev = matchedBids[bestIdx].discountAmount;
+            if (cur < chitAmountNum && (cur >= prev || prev >= chitAmountNum)) {
+              bestIdx = i;
+            }
+          }
+          winningBidIndex = bestIdx;
+        }
+      }
+
+      const winningBid = winningBidIndex >= 0 ? matchedBids[winningBidIndex] : null;
+      const suggestedWinningMembershipId =
+        winningBid && winningBid.matchedMembershipId && !winningBid.alreadyWon
+          ? winningBid.matchedMembershipId
+          : null;
+      const suggestedWinningBidAmount =
+        winningBid && winningBid.discountAmount >= 0 && winningBid.discountAmount < chitAmountNum
+          ? winningBid.discountAmount.toFixed(2)
+          : null;
+
+      let preview = null;
+      if (suggestedWinningBidAmount !== null) {
+        try {
+          preview = calculateAuction({
+            chitAmount: group.chitAmount,
+            totalSlots: group.totalSlots,
+            durationMonths: group.durationMonths,
+            monthNumber: auction.monthNumber,
+            ownerCommission: group.ownerCommission,
+            chitType: 'auction',
+            customBidAmount: suggestedWinningBidAmount,
+          });
+        } catch {
+          preview = null;
+        }
+      }
+
+      const formatInrPlain = (val: number) => `₹${val.toLocaleString('en-IN')}`;
+      const allBidsSummary = matchedBids.length
+        ? `WhatsApp bids (${file.originalname}): ` +
+          matchedBids
+            .map((b, idx) => {
+              const slotTag = b.matchedSlotNumber ? ` [Slot #${String(b.matchedSlotNumber).padStart(2, '0')}]` : '';
+              const winTag = idx === winningBidIndex ? ' ★WIN' : '';
+              const amtTag =
+                bidMode === 'payout'
+                  ? `${formatInrPlain(b.rawAmount)} (disc ${formatInrPlain(b.discountAmount)})`
+                  : formatInrPlain(b.discountAmount);
+              return `${b.participantName}${slotTag}: ${amtTag}${winTag}`;
+            })
+            .join(' | ')
+        : '';
+
+      res.json({
+        bidMode,
+        notes: typeof parsed.notes === 'string' ? parsed.notes.trim() : '',
+        bids: matchedBids,
+        winningBidIndex,
+        suggestedWinningMembershipId,
+        suggestedWinningBidAmount,
+        allBidsSummary,
+        preview,
+      });
+    } catch (error) {
+      console.error('Failed to parse auction proof with Gemini:', error);
+      const errObj = error as { status?: number; message?: string };
+      const status = errObj?.status;
+      if (status === 401 || status === 403) {
+        res.status(502).json({
+          error: 'Gemini API rejected the configured GEMINI_API_KEY. Verify the key in your environment settings.',
+        });
+        return;
+      }
+      if (status === 429) {
+        res.status(429).json({
+          error: 'Gemini AI rate limit reached. Wait a few moments and try uploading the proof again.',
+        });
+        return;
+      }
+      res.status(502).json({
+        error:
+          errObj?.message && errObj.message.length < 220
+            ? errObj.message
+            : 'Unable to analyze the uploaded WhatsApp proof right now. Please check the file and try again.',
+      });
+    }
+  },
+);
+
 router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
   try {
     const auctionId = String(req.params['id'] ?? '');
@@ -1857,6 +2518,8 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
     const body = req.body as {
       winningMembershipId?: string;
       actualAuctionDate?: string;
+      winningBidAmount?: string | number | null;
+      extractedBids?: ExtractedBidItem[];
       remarks?: string;
     };
     const winningMembershipId = String(body.winningMembershipId ?? '');
@@ -1869,6 +2532,25 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
         ? body.actualAuctionDate
         : todayISO();
     const remarks = String(body.remarks ?? '').trim();
+    const rawWinningBid =
+      body.winningBidAmount !== undefined &&
+      body.winningBidAmount !== null &&
+      String(body.winningBidAmount).trim() !== ''
+        ? String(body.winningBidAmount).trim()
+        : null;
+    const sanitizedExtractedBids = Array.isArray(body.extractedBids)
+      ? body.extractedBids.slice(0, 100).map((b) => ({
+          participantName: String(b.participantName ?? '').trim().slice(0, 120),
+          rawAmount: Number.isFinite(Number(b.rawAmount)) ? Number(b.rawAmount) : 0,
+          discountAmount: Number.isFinite(Number(b.discountAmount)) ? Number(b.discountAmount) : 0,
+          rawLine: b.rawLine ? String(b.rawLine).slice(0, 200) : undefined,
+          matchedMembershipId: b.matchedMembershipId && isValidUuid(b.matchedMembershipId) ? b.matchedMembershipId : null,
+          matchedSlotNumber: Number.isInteger(b.matchedSlotNumber) ? Number(b.matchedSlotNumber) : null,
+          matchedMemberName: b.matchedMemberName ? String(b.matchedMemberName).slice(0, 160) : null,
+          confidence: ['high', 'medium', 'low', 'none'].includes(b.confidence) ? b.confidence : 'none',
+          score: Number.isFinite(Number(b.score)) ? Number(b.score) : 0,
+        }))
+      : null;
 
     const finalized = await db.transaction(async (tx) => {
       const aRows = await tx.execute(
@@ -1877,7 +2559,7 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
       const aRow = aRows.rows[0] as { id: string; chit_group_id: string; month_number: number; status: string } | undefined;
       if (!aRow) throw new Error('NOT_FOUND:Auction record not found.');
       if (aRow.status === 'Finalized') {
-        throw new Error('CONFLICT:This auction month has already been finalized.');
+        throw new Error('CONFLICT:This month has already been finalized.');
       }
 
       const [group] = await tx
@@ -1887,6 +2569,11 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
         .limit(1);
       if (!group) throw new Error('NOT_FOUND:Chit group not found.');
 
+      const chitType: 'auction' | 'fixed' = group.chitType === 'fixed' ? 'fixed' : 'auction';
+      if (chitType === 'fixed' && rawWinningBid !== null) {
+        throw new Error('VALIDATION:Fixed payment chit groups do not use auction bid amounts.');
+      }
+
       const [winMembership] = await tx
         .select()
         .from(memberships)
@@ -1895,10 +2582,10 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
         )
         .limit(1);
       if (!winMembership) {
-        throw new Error('VALIDATION:Selected membership does not belong to this chit group.');
+        throw new Error('VALIDATION:Selected membership slot does not belong to this chit group.');
       }
       if (winMembership.status === 'Withdrawn') {
-        throw new Error('VALIDATION:A withdrawn membership cannot win an auction.');
+        throw new Error('VALIDATION:A withdrawn membership slot cannot receive a payout.');
       }
 
       const alreadyWon = await tx
@@ -1914,7 +2601,7 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
         .limit(1);
       if (alreadyWon[0]) {
         throw new Error(
-          `CONFLICT:Member #${winMembership.membershipNumber} has already won Month ${alreadyWon[0].monthNumber} in "${group.name}".`,
+          `CONFLICT:Slot #${winMembership.membershipNumber} has already received the payout in Month ${alreadyWon[0].monthNumber} of "${group.name}".`,
         );
       }
 
@@ -1925,17 +2612,28 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
         .where(eq(membershipCustomers.membershipId, winningMembershipId))
         .orderBy(asc(membershipCustomers.slotPosition));
 
-      const winnerSnapshot = winnerLinks.map((w) => w.fullName).join(' & ') || `Member #${winMembership.membershipNumber}`;
+      const winnerSnapshot = winnerLinks.map((w) => w.fullName).join(' & ') || `Slot #${winMembership.membershipNumber}`;
 
-      // CRITICAL: Uses auction month number (aRow.month_number) and totalSlots (group.totalSlots),
-      // NEVER membershipNumber and NEVER individual customer profile count.
-      const calc = calculateAuction({
-        chitAmount: group.chitAmount,
-        totalSlots: group.totalSlots,
-        durationMonths: group.durationMonths,
-        monthNumber: aRow.month_number,
-        ownerCommission: group.ownerCommission,
-      });
+      let calc;
+      try {
+        calc = calculateAuction({
+          chitAmount: group.chitAmount,
+          totalSlots: group.totalSlots,
+          durationMonths: group.durationMonths,
+          monthNumber: aRow.month_number,
+          ownerCommission: group.ownerCommission,
+          chitType,
+          customBidAmount: chitType === 'auction' ? rawWinningBid : null,
+        });
+      } catch (err) {
+        throw new Error(`VALIDATION:${err instanceof Error ? err.message : 'Invalid bid amount.'}`);
+      }
+
+      if (new Decimal(calc.cashInHand).lt(0)) {
+        throw new Error(
+          'VALIDATION:The entered winning bid amount is too high and results in a negative winner Cash in Hand.',
+        );
+      }
 
       const [updatedAuction] = await tx
         .update(auctions)
@@ -1955,6 +2653,11 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
           monthlyPayPerSlot: calc.monthlyPayPerSlot,
           ownerCommission: calc.ownerCommission,
           cashInHand: calc.cashInHand,
+          winningBidAmount: calc.winningBidAmount,
+          extractedBidsJson:
+            sanitizedExtractedBids && sanitizedExtractedBids.length > 0
+              ? JSON.stringify(sanitizedExtractedBids)
+              : null,
           remarks,
           finalizedBy: req.profile!.id,
           finalizedAt: new Date(),
@@ -1970,7 +2673,13 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
           .where(eq(chitGroups.id, group.id));
       }
 
-      return { updatedAuction, groupName: group.name, winnerSnapshot, membershipNumber: winMembership.membershipNumber };
+      return {
+        updatedAuction,
+        groupName: group.name,
+        chitType,
+        winnerSnapshot,
+        membershipNumber: winMembership.membershipNumber,
+      };
     });
 
     await recordAuditLog({
@@ -1978,7 +2687,10 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
       action: 'FINALIZE_AUCTION',
       entityType: 'auction',
       entityId: finalized.updatedAuction.id,
-      summary: `Finalized "${finalized.groupName}" Month ${finalized.updatedAuction.monthNumber} auction — Winner: Member #${finalized.membershipNumber} (${finalized.winnerSnapshot}), Monthly Pay: ₹${finalized.updatedAuction.monthlyPayPerSlot}, Cash in Hand: ₹${finalized.updatedAuction.cashInHand}.`,
+      summary:
+        finalized.chitType === 'fixed'
+          ? `Recorded "${finalized.groupName}" Month ${finalized.updatedAuction.monthNumber} fixed payout — Recipient: Slot #${finalized.membershipNumber} (${finalized.winnerSnapshot}), Fixed Installment: ₹${finalized.updatedAuction.monthlyPayPerSlot}, Payout: ₹${finalized.updatedAuction.cashInHand}.`
+          : `Finalized "${finalized.groupName}" Month ${finalized.updatedAuction.monthNumber} auction — Winner: Slot #${finalized.membershipNumber} (${finalized.winnerSnapshot}), Discount/Bid: ₹${finalized.updatedAuction.discountAmount}, Monthly Pay: ₹${finalized.updatedAuction.monthlyPayPerSlot}, Cash in Hand: ₹${finalized.updatedAuction.cashInHand}.`,
     });
 
     res.json({ auction: finalized.updatedAuction });
@@ -2030,13 +2742,14 @@ router.get('/collections', async (req: AuthRequest, res) => {
     const expectedPerSlot =
       auction.status === 'Finalized' && auction.monthlyPayPerSlot
         ? auction.monthlyPayPerSlot
-        : calculateAuction({
-            chitAmount: group.chitAmount,
-            totalSlots: group.totalSlots,
-            durationMonths: group.durationMonths,
-            monthNumber: auction.monthNumber,
-            ownerCommission: group.ownerCommission,
-          }).monthlyPayPerSlot;
+          : calculateAuction({
+              chitAmount: group.chitAmount,
+              totalSlots: group.totalSlots,
+              durationMonths: group.durationMonths,
+              monthNumber: auction.monthNumber,
+              ownerCommission: group.ownerCommission,
+              chitType: group.chitType === 'fixed' ? 'fixed' : 'auction',
+            }).monthlyPayPerSlot;
 
     const [groupMemberships, monthPayments] = await Promise.all([
       db
@@ -2136,6 +2849,7 @@ router.get('/collections', async (req: AuthRequest, res) => {
           slotPosition: c.slotPosition,
         })),
         expectedAmount: summary.expectedAmount,
+        perMemberExpectedAmount: calculateMemberShare(summary.expectedAmount, members.length === 2),
         totalPaid: summary.totalPaid,
         remainingBalance: summary.remainingBalance,
         excessAmount: summary.excessAmount,
@@ -2292,6 +3006,7 @@ router.post('/payments', async (req: AuthRequest, res) => {
             durationMonths: group.durationMonths,
             monthNumber: auction.monthNumber,
             ownerCommission: group.ownerCommission,
+            chitType: group.chitType === 'fixed' ? 'fixed' : 'auction',
           }).monthlyPayPerSlot;
     const expectedDec = new Decimal(expectedStr);
     const existingPaidDec = new Decimal(sumMoney(existingPayments.map((p) => p.amount)));
@@ -2465,6 +3180,7 @@ router.put('/payments/:id', async (req: AuthRequest, res) => {
               durationMonths: group.durationMonths,
               monthNumber: auction.monthNumber,
               ownerCommission: group.ownerCommission,
+              chitType: group.chitType === 'fixed' ? 'fixed' : 'auction',
             }).monthlyPayPerSlot;
       const expectedDec = new Decimal(expectedStr);
       const otherPaidDec = new Decimal(sumMoney(siblingPayments.map((p) => p.amount)));
@@ -2614,7 +3330,9 @@ router.get('/payouts', async (req: AuthRequest, res) => {
           winCustomers.map((c) => c.fullName).join(' & ') ||
           'Winner',
         winnerCustomers: winCustomers,
+        isJoint: winCustomers.length === 2,
         cashInHand: summary.cashInHand,
+        perMemberCashInHand: calculateMemberShare(summary.cashInHand, winCustomers.length === 2),
         totalPaid: summary.totalPaid,
         remainingBalance: summary.remainingBalance,
         excessAmount: summary.excessAmount,

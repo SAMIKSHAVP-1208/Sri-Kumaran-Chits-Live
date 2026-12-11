@@ -56,7 +56,7 @@ export function todayISO(): string {
 }
 
 export function formatMembershipLabel(membershipNumber: number): string {
-  return `Member #${String(membershipNumber).padStart(2, '0')}`;
+  return `Slot #${String(membershipNumber).padStart(2, '0')}`;
 }
 
 export function getStatusTextClass(status: string): string {

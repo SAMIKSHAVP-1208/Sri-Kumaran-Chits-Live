@@ -20,6 +20,11 @@ interface CustomerChit {
   joiningDate: string;
   membershipStatus: string;
   isJoint: boolean;
+  currentSlotMonthlyPay: string | null;
+  myMonthlyShare: string | null;
+  wonMonthNumber: number | null;
+  wonSlotCashInHand: string | null;
+  myPayoutShare: string | null;
   jointCoMember: { fullName: string; phone: string; isActive: boolean } | null;
 }
 
@@ -65,7 +70,8 @@ export function CustomerChitsPage() {
                 <th className="py-3 px-6">Chit Name</th>
                 <th className="py-3 px-4 text-right">Chit Amount</th>
                 <th className="py-3 px-4 text-right">Duration</th>
-                <th className="py-3 px-4">Membership No.</th>
+                <th className="py-3 px-4">Slot #</th>
+                <th className="py-3 px-4 text-right">Monthly Share</th>
                 <th className="py-3 px-4">Joining Date</th>
                 <th className="py-3 px-4">Ownership / Joint Member</th>
                 <th className="py-3 px-6">Status</th>
@@ -85,7 +91,30 @@ export function CustomerChitsPage() {
                     {c.durationMonths} months
                   </td>
                   <td className="py-3.5 px-4 tabular-nums font-medium text-slate-900 whitespace-nowrap">
-                    {formatMembershipLabel(c.membershipNumber)}
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{formatMembershipLabel(c.membershipNumber)}</span>
+                      {c.isJoint && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                          Joint
+                        </span>
+                      )}
+                    </span>
+                  </td>
+                  <td className="py-3.5 px-4 text-right tabular-money whitespace-nowrap">
+                    {c.myMonthlyShare ? (
+                      <>
+                        <span className="font-medium text-slate-900">
+                          {formatINR(c.myMonthlyShare)}
+                        </span>
+                        {c.isJoint && c.currentSlotMonthlyPay && (
+                          <span className="block text-[11px] text-slate-500">
+                            50% of {formatINR(c.currentSlotMonthlyPay)}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
                   </td>
                   <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
                     {formatDate(c.joiningDate)}
@@ -93,13 +122,15 @@ export function CustomerChitsPage() {
                   <td className="py-3.5 px-4 text-slate-700 whitespace-nowrap">
                     {c.isJoint && c.jointCoMember ? (
                       <div>
-                        <span className="font-medium">Joint with {c.jointCoMember.fullName}</span>
+                        <span className="font-medium">
+                          Joint 50/50 with {c.jointCoMember.fullName}
+                        </span>
                         <span className="block text-xs text-slate-500 tabular-nums">
                           {c.jointCoMember.phone}
                         </span>
                       </div>
                     ) : (
-                      <span className="text-slate-600">Individual</span>
+                      <span className="text-slate-600">Individual (100%)</span>
                     )}
                   </td>
                   <td className={`py-3.5 px-6 text-xs whitespace-nowrap ${getStatusTextClass(c.membershipStatus)}`}>

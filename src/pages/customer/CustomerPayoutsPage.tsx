@@ -16,9 +16,13 @@ interface CustomerPayoutRow {
   monthNumber: number;
   auctionDate: string;
   membershipNumber: number;
+  isJoint: boolean;
   cashInHand: string;
+  myCashInHand: string;
   totalPaid: string;
+  myTotalPaid: string;
   remainingBalance: string;
+  myRemainingBalance: string;
   status: string;
   payouts: Array<{
     id: string;
@@ -75,9 +79,14 @@ export function CustomerPayoutsPage() {
                 <h2 className="text-base font-semibold text-slate-900">
                   {row.chitGroupName} · Month {row.monthNumber}
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {formatMembershipLabel(row.membershipNumber)} · Won on{' '}
-                  {formatDate(row.auctionDate)}
+                <p className="text-xs text-slate-500 mt-0.5 inline-flex items-center gap-1.5">
+                  <span>{formatMembershipLabel(row.membershipNumber)}</span>
+                  {row.isJoint && (
+                    <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                      Joint · 50/50
+                    </span>
+                  )}
+                  <span>· Won on {formatDate(row.auctionDate)}</span>
                 </p>
               </div>
               <span className={`text-sm ${getStatusTextClass(row.status)}`}>{row.status}</span>
@@ -85,22 +94,43 @@ export function CustomerPayoutsPage() {
 
             <div className="grid grid-cols-3 gap-4 px-6 py-4 border-b border-slate-100 text-sm">
               <div>
-                <p className="text-xs text-slate-500">Calculated Cash in Hand</p>
-                <p className="tabular-money font-semibold text-slate-900 mt-0.5">
-                  {formatINR(row.cashInHand)}
+                <p className="text-xs text-slate-500">
+                  {row.isJoint ? 'Your Payout Share (50%)' : 'Calculated Cash in Hand'}
                 </p>
+                <p className="tabular-money font-semibold text-slate-900 mt-0.5">
+                  {formatINR(row.isJoint ? row.myCashInHand : row.cashInHand)}
+                </p>
+                {row.isJoint && (
+                  <p className="text-[11px] text-slate-500 tabular-money mt-0.5">
+                    Slot total: {formatINR(row.cashInHand)}
+                  </p>
+                )}
               </div>
               <div>
-                <p className="text-xs text-slate-500">Amount Paid</p>
+                <p className="text-xs text-slate-500">
+                  {row.isJoint ? 'Paid to You' : 'Amount Paid'}
+                </p>
                 <p className="tabular-money font-semibold text-emerald-700 mt-0.5">
-                  {formatINR(row.totalPaid)}
+                  {formatINR(row.isJoint ? row.myTotalPaid : row.totalPaid)}
                 </p>
+                {row.isJoint && (
+                  <p className="text-[11px] text-slate-500 tabular-money mt-0.5">
+                    Slot total: {formatINR(row.totalPaid)}
+                  </p>
+                )}
               </div>
               <div>
-                <p className="text-xs text-slate-500">Remaining Payout</p>
-                <p className="tabular-money font-semibold text-slate-900 mt-0.5">
-                  {formatINR(row.remainingBalance)}
+                <p className="text-xs text-slate-500">
+                  {row.isJoint ? 'Your Remaining Share' : 'Remaining Payout'}
                 </p>
+                <p className="tabular-money font-semibold text-slate-900 mt-0.5">
+                  {formatINR(row.isJoint ? row.myRemainingBalance : row.remainingBalance)}
+                </p>
+                {row.isJoint && (
+                  <p className="text-[11px] text-slate-500 tabular-money mt-0.5">
+                    Slot total: {formatINR(row.remainingBalance)}
+                  </p>
+                )}
               </div>
             </div>
 

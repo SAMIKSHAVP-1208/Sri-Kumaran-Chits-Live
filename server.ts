@@ -19,8 +19,37 @@ import {
   getOrCreateBusinessSettings,
   handleDbError,
   isValidUuid,
+  normalizePhoneDigits,
   recordAuditLog,
 } from './src/server/helpers.ts';
+
+async function findMatchingActiveCustomer(
+  queryDb: Pick<typeof db, 'select'>,
+  email: string,
+  phone: string,
+): Promise<{ id: string; fullName: string; phone: string } | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (cleanEmail) {
+    const [byEmail] = await queryDb
+      .select({ id: customers.id, fullName: customers.fullName, phone: customers.phone })
+      .from(customers)
+      .where(and(eq(customers.isActive, true), sql`lower(trim(${customers.email})) = ${cleanEmail}`))
+      .limit(1);
+    if (byEmail) return byEmail;
+  }
+
+  const normalizedPhone = normalizePhoneDigits(phone);
+  if (normalizedPhone) {
+    const activeCustomers = await queryDb
+      .select({ id: customers.id, fullName: customers.fullName, phone: customers.phone })
+      .from(customers)
+      .where(eq(customers.isActive, true));
+    const byPhone = activeCustomers.find((c) => normalizePhoneDigits(c.phone) === normalizedPhone);
+    if (byPhone) return byPhone;
+  }
+
+  return null;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,7 +92,8 @@ async function startServer() {
       };
 
       const fullName = String(body.fullName ?? '').trim() || displayName || email.split('@')[0] || 'User';
-      const phone = String(body.phone ?? '').trim();
+      const tokenPhone = String(req.user!.phone_number ?? '').trim();
+      const phone = String(body.phone ?? '').trim() || tokenPhone;
       const registrationNote = String(body.registrationNote ?? '').trim();
 
       const result = await db.transaction(async (tx) => {
@@ -75,21 +105,36 @@ async function startServer() {
 
         if (existingRows[0]) {
           const existing = existingRows[0];
+          const effectivePhone = phone || existing.phone || '';
           const updateFields: Partial<typeof profiles.$inferInsert> = {
             email,
             updatedAt: new Date(),
           };
+          let autoLinkedCustomerName: string | null = null;
+
           if (existing.status === 'pending' && existing.role === 'customer') {
             if (body.fullName && body.fullName.trim()) updateFields.fullName = body.fullName.trim();
             if (body.phone !== undefined) updateFields.phone = phone;
             if (body.registrationNote !== undefined) updateFields.registrationNote = registrationNote;
+
+            if (!existing.customerId) {
+              const matched = await findMatchingActiveCustomer(tx, email, effectivePhone);
+              if (matched) {
+                updateFields.customerId = matched.id;
+                updateFields.status = 'active';
+                updateFields.role = 'customer';
+                updateFields.fullName = matched.fullName || existing.fullName || fullName;
+                updateFields.phone = matched.phone || effectivePhone;
+                autoLinkedCustomerName = matched.fullName;
+              }
+            }
           }
           const [updated] = await tx
             .update(profiles)
             .set(updateFields)
             .where(eq(profiles.id, existing.id))
             .returning();
-          return { profile: updated, bootstrappedOwner: false };
+          return { profile: updated, bootstrappedOwner: false, autoLinkedCustomerName };
         }
 
         // Check pre-authorized admin/owner invitation by email
@@ -101,7 +146,11 @@ async function startServer() {
 
         let role: 'owner' | 'admin' | 'customer' = 'customer';
         let status: 'active' | 'pending' = 'pending';
+        let customerId: string | null = null;
+        let resolvedFullName = invite?.fullName || fullName;
+        let resolvedPhone = phone;
         let bootstrappedOwner = false;
+        let autoLinkedCustomerName: string | null = null;
 
         if (invite) {
           role = invite.role === 'owner' ? 'owner' : 'admin';
@@ -125,15 +174,28 @@ async function startServer() {
           }
         }
 
+        // Instant auto-join: match customer sign-ins against pre-registered active Member records
+        if (role === 'customer' && !customerId) {
+          const matched = await findMatchingActiveCustomer(tx, email, phone);
+          if (matched) {
+            customerId = matched.id;
+            status = 'active';
+            resolvedFullName = matched.fullName || resolvedFullName;
+            resolvedPhone = matched.phone || resolvedPhone;
+            autoLinkedCustomerName = matched.fullName;
+          }
+        }
+
         const [inserted] = await tx
           .insert(profiles)
           .values({
             uid,
             email,
-            fullName: invite?.fullName || fullName,
-            phone,
+            fullName: resolvedFullName,
+            phone: resolvedPhone,
             role,
             status,
+            customerId,
             registrationNote,
           })
           .onConflictDoUpdate({
@@ -142,7 +204,7 @@ async function startServer() {
           })
           .returning();
 
-        return { profile: inserted, bootstrappedOwner };
+        return { profile: inserted, bootstrappedOwner, autoLinkedCustomerName };
       });
 
       if (result.bootstrappedOwner) {
@@ -152,6 +214,16 @@ async function startServer() {
           entityType: 'profile',
           entityId: result.profile.id,
           summary: `Initialized Owner account for ${result.profile.email}.`,
+        });
+      }
+
+      if (result.autoLinkedCustomerName) {
+        await recordAuditLog({
+          actor: result.profile,
+          action: 'AUTO_LINK_CUSTOMER',
+          entityType: 'profile',
+          entityId: result.profile.id,
+          summary: `Automatically linked customer login ${result.profile.email} to pre-registered member "${result.autoLinkedCustomerName}".`,
         });
       }
 
@@ -173,20 +245,59 @@ async function startServer() {
 
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     try {
-      if (!req.profile) {
+      let currentProfile = req.profile ?? null;
+      if (!currentProfile) {
         res.json({ profile: null });
         return;
       }
+
+      // If still pending and unlinked, check whether an admin has registered their email or phone
+      if (
+        currentProfile.role === 'customer' &&
+        currentProfile.status === 'pending' &&
+        !currentProfile.customerId
+      ) {
+        const matched = await findMatchingActiveCustomer(
+          db,
+          currentProfile.email || req.user?.email || '',
+          currentProfile.phone || req.user?.phone_number || '',
+        );
+        if (matched) {
+          const [activated] = await db
+            .update(profiles)
+            .set({
+              customerId: matched.id,
+              status: 'active',
+              role: 'customer',
+              fullName: matched.fullName || currentProfile.fullName,
+              phone: matched.phone || currentProfile.phone,
+              updatedAt: new Date(),
+            })
+            .where(eq(profiles.id, currentProfile.id))
+            .returning();
+          if (activated) {
+            currentProfile = activated;
+            await recordAuditLog({
+              actor: activated,
+              action: 'AUTO_LINK_CUSTOMER',
+              entityType: 'profile',
+              entityId: activated.id,
+              summary: `Automatically linked customer login ${activated.email} to pre-registered member "${matched.fullName}".`,
+            });
+          }
+        }
+      }
+
       let customerName: string | null = null;
-      if (req.profile.customerId) {
+      if (currentProfile.customerId) {
         const [c] = await db
           .select({ fullName: customers.fullName })
           .from(customers)
-          .where(eq(customers.id, req.profile.customerId))
+          .where(eq(customers.id, currentProfile.customerId))
           .limit(1);
         customerName = c?.fullName ?? null;
       }
-      res.json({ profile: { ...req.profile, customerName } });
+      res.json({ profile: { ...currentProfile, customerName } });
     } catch (error) {
       handleDbError(res, error, 'Unable to fetch user profile.');
     }

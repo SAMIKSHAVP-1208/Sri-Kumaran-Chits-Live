@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Calendar } from 'lucide-react';
+import { Calendar, FileUp } from 'lucide-react';
 import { FinalizeAuctionModal } from '../../components/FinalizeAuctionModal';
 import { Modal } from '../../components/Modal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
@@ -23,13 +23,20 @@ export function AdminAuctionsPage() {
   const [success, setSuccess] = useState<string | null>(null);
 
   const [finalizeTarget, setFinalizeTarget] = useState<AuctionItem | null>(null);
+  const [finalizeProofFile, setFinalizeProofFile] = useState<File | null>(null);
   const [eligibleMembers, setEligibleMembers] = useState<MembershipItem[]>([]);
+
+  const quickUploadAuctionRef = useRef<AuctionItem | null>(null);
+  const quickFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [editSched, setEditSched] = useState<AuctionItem | null>(null);
   const [schedDate, setSchedDate] = useState('');
   const [schedDueDate, setSchedDueDate] = useState('');
   const [schedRemarks, setSchedRemarks] = useState('');
   const [schedSaving, setSchedSaving] = useState(false);
+
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
+  const isFixedOnlyView = selectedGroup?.chitType === 'fixed';
 
   const loadGroups = useCallback(async () => {
     try {
@@ -54,7 +61,7 @@ export function AdminAuctionsPage() {
       );
       setAuctions(res.auctions);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load monthly auctions.');
+      setError(err instanceof Error ? err.message : 'Unable to load monthly schedule.');
     } finally {
       setLoading(false);
     }
@@ -68,17 +75,23 @@ export function AdminAuctionsPage() {
     void loadAuctions();
   }, [loadAuctions]);
 
-  const openFinalize = async (auction: AuctionItem) => {
+  const openFinalize = async (auction: AuctionItem, initialFile: File | null = null) => {
     setError(null);
     try {
       const detail = await apiGet<{ memberships: MembershipItem[] }>(
         `/api/admin/chit-groups/${auction.chitGroupId}`,
       );
       setEligibleMembers(detail.memberships.filter((m) => m.status !== 'Withdrawn' && !m.hasWon));
+      setFinalizeProofFile(initialFile);
       setFinalizeTarget(auction);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load eligible members.');
     }
+  };
+
+  const triggerQuickProofUpload = (auction: AuctionItem) => {
+    quickUploadAuctionRef.current = auction;
+    quickFileInputRef.current?.click();
   };
 
   const handleSaveSchedule = async (e: FormEvent) => {
@@ -92,7 +105,7 @@ export function AdminAuctionsPage() {
         remarks: schedRemarks.trim(),
       });
       setSuccess(
-        `Updated "${editSched.chitGroupName}" Month ${editSched.monthNumber} auction schedule.`,
+        `Updated "${editSched.chitGroupName}" Month ${editSched.monthNumber} schedule.`,
       );
       setEditSched(null);
       await loadAuctions();
@@ -105,10 +118,26 @@ export function AdminAuctionsPage() {
 
   return (
     <div className="space-y-6">
+      <input
+        ref={quickFileInputRef}
+        type="file"
+        accept="image/*,.pdf,.txt"
+        onChange={(e) => {
+          const file = e.target.files?.[0] ?? null;
+          e.target.value = '';
+          const target = quickUploadAuctionRef.current;
+          quickUploadAuctionRef.current = null;
+          if (file && target) {
+            void openFinalize(target, file);
+          }
+        }}
+        className="hidden"
+      />
+
       <p className="text-sm text-slate-600">
-        View the monthly auction schedule, record winning memberships, and lock decimal-safe
-        calculation snapshots. Fixed 1.4% interest rate; second month and final month apply ₹0
-        discount and ₹0 owner commission.
+        {isFixedOnlyView
+          ? 'Monthly Payout & Fixed Installment Schedule. No bidding is used for this group—each month records which slot received the fixed payout.'
+          : 'View monthly auction and fixed payout schedules. For auction-based groups, upload a WhatsApp screenshot, PDF, or text file to auto-fill bids and winning member.'}
       </p>
 
       {error && <NoticeBanner tone="error" message={error} onDismiss={() => setError(null)} />}
@@ -119,12 +148,12 @@ export function AdminAuctionsPage() {
           <select
             value={selectedGroupId}
             onChange={(e) => setSelectedGroupId(e.target.value)}
-            className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white min-w-[220px]"
+            className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white min-w-[240px]"
           >
             <option value="">All Active Chit Groups</option>
             {groups.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.name}
+                {g.name} ({g.chitType === 'fixed' ? 'Fixed' : 'Auction'})
               </option>
             ))}
           </select>
@@ -146,11 +175,11 @@ export function AdminAuctionsPage() {
         </div>
 
         {loading ? (
-          <TableSkeleton rows={6} cols={8} />
+          <TableSkeleton rows={6} cols={isFixedOnlyView ? 7 : 9} />
         ) : auctions.length === 0 ? (
           <EmptyState
-            title="No auctions found"
-            description="Monthly auction rows are created automatically when you add a chit group."
+            title="No monthly entries found"
+            description="Monthly rows are created automatically when you add a chit group."
             action={
               groups.length === 0 ? (
                 <Link
@@ -169,86 +198,129 @@ export function AdminAuctionsPage() {
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                   <th className="py-3 px-6">Chit Name</th>
                   <th className="py-3 px-4">Month</th>
-                  <th className="py-3 px-4">Auction Date</th>
-                  <th className="py-3 px-4">Winner</th>
-                  <th className="py-3 px-4 text-right">Interest</th>
-                  <th className="py-3 px-4 text-right">Discount</th>
-                  <th className="py-3 px-4 text-right">Monthly Pay</th>
-                  <th className="py-3 px-4 text-right">Cash in Hand</th>
+                  <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Date' : 'Date'}</th>
+                  <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Recipient' : 'Winner / Recipient'}</th>
+                  {!isFixedOnlyView && (
+                    <>
+                      <th className="py-3 px-4 text-right">Interest</th>
+                      <th className="py-3 px-4 text-right">Discount / Bid</th>
+                    </>
+                  )}
+                  <th className="py-3 px-4 text-right">
+                    {isFixedOnlyView ? 'Fixed Installment' : 'Monthly Pay'}
+                  </th>
+                  <th className="py-3 px-4 text-right">
+                    {isFixedOnlyView ? 'Fixed Payout' : 'Cash in Hand'}
+                  </th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-6 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {auctions.map((a) => (
-                  <tr key={a.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
-                      <Link
-                        to={`/admin/chit-groups/${a.chitGroupId}`}
-                        className="hover:text-blue-700 hover:underline underline-offset-2"
-                      >
-                        {a.chitGroupName}
-                      </Link>
-                    </td>
-                    <td className="py-3 px-4 text-slate-800 tabular-nums whitespace-nowrap">
-                      Month {a.monthNumber}/{a.durationMonths}
-                      {a.isSpecialMonth && (
-                        <span className="text-xs text-gold-600 ml-1.5">· Special</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
-                      {formatDate(a.actualAuctionDate || a.scheduledDate)}
-                    </td>
-                    <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
-                      {a.status === 'Finalized'
-                        ? `${formatMembershipLabel(a.winningMembershipNumber ?? 0)} · ${a.winningCustomersSnapshot ?? ''}`
-                        : '—'}
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                      {formatINR(a.preview.interestAmount)}
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                      {formatINR(a.preview.discountAmount)}
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
-                      {formatINR(a.preview.monthlyPayPerSlot)}
-                    </td>
-                    <td className="py-3 px-4 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
-                      {formatINR(a.preview.cashInHand)}
-                    </td>
-                    <td className={`py-3 px-4 text-xs whitespace-nowrap ${getStatusTextClass(a.status)}`}>
-                      {a.status}
-                    </td>
-                    <td className="py-3 px-6 text-right whitespace-nowrap">
-                      {a.status === 'Scheduled' ? (
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditSched(a);
-                              setSchedDate(a.scheduledDate);
-                              setSchedDueDate(a.dueDate);
-                              setSchedRemarks(a.remarks);
-                            }}
-                            aria-label="Edit auction schedule"
-                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
+                {auctions.map((a) => {
+                  const rowFixed = a.chitType === 'fixed';
+                  return (
+                    <tr key={a.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          <Link
+                            to={`/admin/chit-groups/${a.chitGroupId}`}
+                            className="hover:text-blue-700 hover:underline underline-offset-2"
                           >
-                            <Calendar className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void openFinalize(a)}
-                            className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
-                          >
-                            Record Winner
-                          </button>
+                            {a.chitGroupName}
+                          </Link>
+                          {rowFixed && (
+                            <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              Fixed
+                            </span>
+                          )}
                         </div>
-                      ) : (
-                        <span className="text-xs text-slate-400">Finalized</span>
+                      </td>
+                      <td className="py-3 px-4 text-slate-800 tabular-nums whitespace-nowrap">
+                        Month {a.monthNumber}/{a.durationMonths}
+                        {!rowFixed && a.isSpecialMonth && (
+                          <span className="text-xs text-gold-600 ml-1.5">· Special</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                        {formatDate(a.actualAuctionDate || a.scheduledDate)}
+                      </td>
+                      <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                        {a.status === 'Finalized'
+                          ? `${formatMembershipLabel(a.winningMembershipNumber ?? 0)} · ${a.winningCustomersSnapshot ?? ''}`
+                          : '—'}
+                      </td>
+                      {!isFixedOnlyView && (
+                        <>
+                          <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
+                            {rowFixed ? '—' : formatINR(a.preview.interestAmount)}
+                          </td>
+                          <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
+                            {rowFixed ? (
+                              '—'
+                            ) : (
+                              <div>
+                                <span>{formatINR(a.preview.discountAmount)}</span>
+                                {a.winningBidAmount !== null && (
+                                  <span className="block text-[10px] text-blue-700">Bid</span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </>
                       )}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
+                        {formatINR(a.preview.monthlyPayPerSlot)}
+                      </td>
+                      <td className="py-3 px-4 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
+                        {formatINR(a.preview.cashInHand)}
+                      </td>
+                      <td className={`py-3 px-4 text-xs whitespace-nowrap ${getStatusTextClass(a.status)}`}>
+                        {a.status}
+                      </td>
+                      <td className="py-3 px-6 text-right whitespace-nowrap">
+                        {a.status === 'Scheduled' ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditSched(a);
+                                setSchedDate(a.scheduledDate);
+                                setSchedDueDate(a.dueDate);
+                                setSchedRemarks(a.remarks);
+                              }}
+                              aria-label="Edit schedule"
+                              title="Edit scheduled dates"
+                              className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
+                            >
+                              <Calendar className="w-3.5 h-3.5" />
+                            </button>
+                            {!rowFixed && (
+                              <button
+                                type="button"
+                                onClick={() => triggerQuickProofUpload(a)}
+                                title="Upload WhatsApp Auction Proof (Image, PDF, or Text File)"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                              >
+                                <FileUp className="w-3.5 h-3.5" />
+                                Upload Proof
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void openFinalize(a)}
+                              className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
+                            >
+                              {rowFixed ? 'Record Payout' : 'Record Winner'}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">Finalized</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -265,7 +337,7 @@ export function AdminAuctionsPage() {
         <form onSubmit={handleSaveSchedule} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              Scheduled Auction Date
+              {editSched?.chitType === 'fixed' ? 'Scheduled Payout Date' : 'Scheduled Auction Date'}
             </label>
             <input
               type="date"
@@ -317,13 +389,21 @@ export function AdminAuctionsPage() {
 
       <FinalizeAuctionModal
         open={Boolean(finalizeTarget)}
-        onClose={() => setFinalizeTarget(null)}
+        onClose={() => {
+          setFinalizeTarget(null);
+          setFinalizeProofFile(null);
+        }}
         onFinalized={() => {
-          setSuccess('Auction finalized and snapshot saved.');
+          setSuccess(
+            finalizeTarget?.chitType === 'fixed'
+              ? 'Monthly fixed payout recorded and locked.'
+              : 'Auction finalized and snapshot saved.',
+          );
           void loadAuctions();
         }}
         auction={finalizeTarget}
         eligibleMemberships={eligibleMembers}
+        initialProofFile={finalizeProofFile}
       />
     </div>
   );

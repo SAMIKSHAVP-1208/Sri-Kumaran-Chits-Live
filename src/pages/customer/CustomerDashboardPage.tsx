@@ -4,7 +4,32 @@ import { FileText } from 'lucide-react';
 import { DocumentViewerModal } from '../../components/DocumentViewerModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiGet } from '../../services/api';
-import { formatDate, formatINR, formatMembershipLabel } from '../../utils/formatters';
+import {
+  formatDate,
+  formatINR,
+  formatMembershipLabel,
+  getStatusTextClass,
+} from '../../utils/formatters';
+
+interface CustomerDashboardSlot {
+  id: string;
+  chitGroupName: string;
+  chitAmount: string;
+  durationMonths: number;
+  totalSlots: number;
+  chitStatus: string;
+  membershipNumber: number;
+  membershipStatus: string;
+  isJoint: boolean;
+  coMemberName: string | null;
+  currentMonthNumber: number | null;
+  isEstimatedMonthlyPay: boolean;
+  currentSlotMonthlyPay: string | null;
+  myMonthlyShare: string | null;
+  wonMonthNumber: number | null;
+  wonSlotCashInHand: string | null;
+  myPayoutShare: string | null;
+}
 
 interface CustomerDashboardData {
   summary: {
@@ -13,21 +38,30 @@ interface CustomerDashboardData {
     totalMonthlyDues: string;
     totalAmountPaid: string;
     outstandingBalance: string;
+    hasJointMembership: boolean;
   };
+  mySlots: CustomerDashboardSlot[];
   upcomingAuctions: Array<{
+    key: string;
     id: string;
     chitGroupName: string;
+    membershipNumber: number;
+    isJoint: boolean;
     monthNumber: number;
     scheduledDate: string;
     dueDate: string;
     isSpecialMonth: boolean;
     monthlyPayPerSlot: string;
+    myMonthlyShare: string;
+    cashInHand: string;
+    myPayoutShare: string;
   }>;
   recentPayments: Array<{
     id: string;
     chitGroupName: string;
     monthNumber: number;
     membershipNumber: number;
+    isJoint: boolean;
     paidByCustomerName: string;
     amount: string;
     paymentDate: string;
@@ -62,6 +96,7 @@ export function CustomerDashboardPage() {
     return <NoticeBanner tone="error" message={error ?? 'Unable to load dashboard.'} />;
   }
 
+  const shareHint = data.summary.hasJointMembership ? '50% share on joint slots' : undefined;
   const cards = [
     { label: 'Active Chits', value: String(data.summary.activeChits), link: '/customer/chits' },
     {
@@ -72,18 +107,21 @@ export function CustomerDashboardPage() {
     {
       label: 'Total Monthly Dues',
       value: formatINR(data.summary.totalMonthlyDues),
+      hint: shareHint,
       money: true,
       link: '/customer/payments',
     },
     {
       label: 'Total Amount Paid',
       value: formatINR(data.summary.totalAmountPaid),
+      hint: shareHint,
       money: true,
       link: '/customer/payments',
     },
     {
       label: 'Outstanding Balance',
       value: formatINR(data.summary.outstandingBalance),
+      hint: shareHint,
       money: true,
       link: '/customer/payments',
     },
@@ -106,9 +144,119 @@ export function CustomerDashboardPage() {
             >
               {c.value}
             </p>
+            {c.hint && <p className="text-[11px] text-blue-700 mt-1">{c.hint}</p>}
           </Link>
         ))}
       </div>
+
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">My Enrolled Slots</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Assigned slot numbers and your installment and payout share. Joint slots are split
+              50/50.
+            </p>
+          </div>
+          <Link
+            to="/customer/chits"
+            className="text-xs font-medium text-blue-700 hover:text-blue-800"
+          >
+            All chits
+          </Link>
+        </div>
+        {data.mySlots.length === 0 ? (
+          <EmptyState
+            title="No enrolled slots yet"
+            description="Once the administrator assigns you to a chit group slot, it will appear here."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
+                  <th className="py-3 px-6">Chit Name</th>
+                  <th className="py-3 px-4">Slot #</th>
+                  <th className="py-3 px-4">Share</th>
+                  <th className="py-3 px-4 text-right">Monthly Installment</th>
+                  <th className="py-3 px-4 text-right">Auction Payout</th>
+                  <th className="py-3 px-6">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {data.mySlots.map((slot) => (
+                  <tr key={slot.id}>
+                    <td className="py-3.5 px-6 whitespace-nowrap">
+                      <p className="font-medium text-slate-900">{slot.chitGroupName}</p>
+                      <p className="text-xs text-slate-500 mt-0.5 tabular-money">
+                        {formatINR(slot.chitAmount)} · {slot.totalSlots} slots
+                      </p>
+                    </td>
+                    <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
+                      <div className="inline-flex items-center gap-2 font-medium text-slate-900">
+                        <span>{formatMembershipLabel(slot.membershipNumber)}</span>
+                        {slot.isJoint && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                            Joint
+                          </span>
+                        )}
+                      </div>
+                      {slot.isJoint && slot.coMemberName && (
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Shared with {slot.coMemberName}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 text-xs whitespace-nowrap text-slate-600">
+                      {slot.isJoint ? '50% (Joint 50/50)' : '100% (Individual)'}
+                    </td>
+                    <td className="py-3.5 px-4 text-right tabular-money whitespace-nowrap">
+                      {slot.myMonthlyShare ? (
+                        <>
+                          <span className="font-medium text-slate-900">
+                            {formatINR(slot.myMonthlyShare)}
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            {slot.isJoint && slot.currentSlotMonthlyPay
+                              ? `50% of ${formatINR(slot.currentSlotMonthlyPay)} slot`
+                              : slot.currentMonthNumber
+                                ? `${slot.isEstimatedMonthlyPay ? 'Est. ' : ''}Month ${slot.currentMonthNumber}`
+                                : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                    <td className="py-3.5 px-4 text-right tabular-money whitespace-nowrap">
+                      {slot.myPayoutShare && slot.wonMonthNumber ? (
+                        <>
+                          <span className="font-semibold text-emerald-700">
+                            {formatINR(slot.myPayoutShare)}
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            Won Month {slot.wonMonthNumber}
+                            {slot.isJoint && slot.wonSlotCashInHand
+                              ? ` · 50% of ${formatINR(slot.wonSlotCashInHand)}`
+                              : ''}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-400">Not yet won</span>
+                      )}
+                    </td>
+                    <td
+                      className={`py-3.5 px-6 text-xs whitespace-nowrap ${getStatusTextClass(slot.membershipStatus)}`}
+                    >
+                      {slot.membershipStatus}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
@@ -131,17 +279,29 @@ export function CustomerDashboardPage() {
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                   <th className="py-3 px-6">Chit Name</th>
+                  <th className="py-3 px-4">Slot #</th>
                   <th className="py-3 px-4">Month</th>
                   <th className="py-3 px-4">Auction Date</th>
                   <th className="py-3 px-4">Due Date</th>
-                  <th className="py-3 px-6 text-right">Est. Monthly Pay</th>
+                  <th className="py-3 px-4 text-right">Est. Monthly Share</th>
+                  <th className="py-3 px-6 text-right">Est. Payout Share</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {data.upcomingAuctions.map((a) => (
-                  <tr key={a.id}>
+                  <tr key={a.key}>
                     <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
                       {a.chitGroupName}
+                    </td>
+                    <td className="py-3 px-4 tabular-nums whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5 text-slate-700">
+                        <span>{formatMembershipLabel(a.membershipNumber)}</span>
+                        {a.isJoint && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                            Joint
+                          </span>
+                        )}
+                      </span>
                     </td>
                     <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                       Month {a.monthNumber}
@@ -155,8 +315,21 @@ export function CustomerDashboardPage() {
                     <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                       {formatDate(a.dueDate)}
                     </td>
-                    <td className="py-3 px-6 text-right tabular-money font-medium whitespace-nowrap">
-                      {formatINR(a.monthlyPayPerSlot)}
+                    <td className="py-3 px-4 text-right tabular-money font-medium whitespace-nowrap">
+                      {formatINR(a.myMonthlyShare)}
+                      {a.isJoint && (
+                        <span className="block text-[11px] font-normal text-slate-500">
+                          of {formatINR(a.monthlyPayPerSlot)} slot
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-6 text-right tabular-money font-medium text-emerald-700 whitespace-nowrap">
+                      {formatINR(a.myPayoutShare)}
+                      {a.isJoint && (
+                        <span className="block text-[11px] font-normal text-slate-500">
+                          of {formatINR(a.cashInHand)} slot
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -210,7 +383,15 @@ export function CustomerDashboardPage() {
                       {p.chitGroupName}
                     </td>
                     <td className="py-3 px-4 text-slate-600 tabular-nums whitespace-nowrap">
-                      {formatMembershipLabel(p.membershipNumber)} · Month {p.monthNumber}
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>{formatMembershipLabel(p.membershipNumber)}</span>
+                        {p.isJoint && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                            Joint
+                          </span>
+                        )}
+                        <span>· Month {p.monthNumber}</span>
+                      </span>
                     </td>
                     <td className="py-3 px-4 text-slate-800 whitespace-nowrap">
                       {p.paidByCustomerName}

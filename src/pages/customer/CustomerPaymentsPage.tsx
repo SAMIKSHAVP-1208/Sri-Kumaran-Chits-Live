@@ -18,8 +18,11 @@ interface CustomerPaymentRow {
   monthNumber: number;
   dueDate: string;
   expectedAmount: string;
+  myExpectedAmount: string;
   totalPaid: string;
+  myPaidAmount: string;
   remainingBalance: string;
+  myRemainingBalance: string;
   excessAmount: string;
   status: string;
   lastPaymentDate: string | null;
@@ -138,9 +141,13 @@ function CustomerPaymentRowGroup({
         </td>
         <td className="py-3.5 px-4 whitespace-nowrap">
           <p className="font-medium text-slate-900">{row.chitGroupName}</p>
-          <p className="text-xs text-slate-500 mt-0.5">
-            {formatMembershipLabel(row.membershipNumber)}
-            {row.isJoint ? ' · Joint Slot' : ''}
+          <p className="text-xs text-slate-500 mt-0.5 inline-flex items-center gap-1.5">
+            <span>{formatMembershipLabel(row.membershipNumber)}</span>
+            {row.isJoint && (
+              <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                Joint · 50/50
+              </span>
+            )}
           </p>
         </td>
         <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
@@ -148,13 +155,28 @@ function CustomerPaymentRowGroup({
           <span className="block text-xs text-slate-500">Due {formatDate(row.dueDate)}</span>
         </td>
         <td className="py-3.5 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-          {formatINR(row.expectedAmount)}
+          {formatINR(row.isJoint ? row.myExpectedAmount : row.expectedAmount)}
+          {row.isJoint && (
+            <span className="block text-[11px] text-slate-500">
+              Slot: {formatINR(row.expectedAmount)}
+            </span>
+          )}
         </td>
         <td className="py-3.5 px-4 text-right tabular-money font-medium text-emerald-700 whitespace-nowrap">
-          {formatINR(row.totalPaid)}
+          {formatINR(row.isJoint ? row.myPaidAmount : row.totalPaid)}
+          {row.isJoint && (
+            <span className="block text-[11px] font-normal text-slate-500">
+              Slot: {formatINR(row.totalPaid)}
+            </span>
+          )}
         </td>
         <td className="py-3.5 px-4 text-right tabular-money font-semibold text-slate-900 whitespace-nowrap">
-          {formatINR(row.remainingBalance)}
+          {formatINR(row.isJoint ? row.myRemainingBalance : row.remainingBalance)}
+          {row.isJoint && (
+            <span className="block text-[11px] font-normal text-slate-500">
+              Slot: {formatINR(row.remainingBalance)}
+            </span>
+          )}
         </td>
         <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
           {formatDate(row.lastPaymentDate)}

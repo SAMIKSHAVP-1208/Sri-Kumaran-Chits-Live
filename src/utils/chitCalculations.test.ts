@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   calculateAuction,
+  calculateMemberRemaining,
+  calculateMemberShare,
   calculatePaymentSummary,
   calculatePayoutSummary,
   generateMonthlySchedule,
@@ -149,6 +151,76 @@ describe('Sri Kumaran Chits — Auction Calculation Engine (Decimal-safe)', () =
       }),
     ).toThrow();
   });
+
+  it('calculates fixed payment chit groups with zero discount, interest, and commission', () => {
+    for (const monthNumber of [1, 2, 5, 10]) {
+      const res = calculateAuction({
+        chitAmount: 200000,
+        totalSlots: 10,
+        durationMonths: 10,
+        monthNumber,
+        ownerCommission: 2000,
+        chitType: 'fixed',
+      });
+
+      expect(res.chitType).toBe('fixed');
+      expect(res.isSpecialMonth).toBe(false);
+      expect(res.interestAmount).toBe('0.00');
+      expect(res.discountAmount).toBe('0.00');
+      expect(res.dividendPerSlot).toBe('0.00');
+      expect(res.afterDiscountAmount).toBe('200000.00');
+      expect(res.monthlyPayPerSlot).toBe('20000.00');
+      expect(res.ownerCommission).toBe('0.00');
+      expect(res.cashInHand).toBe('200000.00');
+    }
+
+    const schedule = generateMonthlySchedule('2026-01-01', 10, 10, 15, 'fixed');
+    expect(schedule).toHaveLength(10);
+    expect(schedule.every((s) => !s.isSpecialMonth)).toBe(true);
+  });
+
+  it('calculates auction-based chit with a custom winning bid amount and dividend per slot', () => {
+    const res = calculateAuction({
+      chitAmount: 200000,
+      totalSlots: 10,
+      durationMonths: 10,
+      monthNumber: 1,
+      ownerCommission: 2000,
+      chitType: 'auction',
+      customBidAmount: '25000',
+    });
+
+    expect(res.chitType).toBe('auction');
+    expect(res.discountAmount).toBe('25000.00');
+    expect(res.dividendPerSlot).toBe('2500.00');
+    expect(res.afterDiscountAmount).toBe('175000.00');
+    expect(res.monthlyPayPerSlot).toBe('17500.00');
+    expect(res.ownerCommission).toBe('2000.00');
+    expect(res.cashInHand).toBe('155500.00');
+    expect(res.winningBidAmount).toBe('25000.00');
+  });
+
+  it('rejects negative or excessive custom winning bid amounts', () => {
+    expect(() =>
+      calculateAuction({
+        chitAmount: 200000,
+        totalSlots: 10,
+        durationMonths: 10,
+        monthNumber: 1,
+        customBidAmount: -100,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      calculateAuction({
+        chitAmount: 200000,
+        totalSlots: 10,
+        durationMonths: 10,
+        monthNumber: 1,
+        customBidAmount: 200000,
+      }),
+    ).toThrow();
+  });
 });
 
 describe('Payment & Payout Balance Calculations', () => {
@@ -203,5 +275,19 @@ describe('Payment & Payout Balance Calculations', () => {
     const settled = calculatePayoutSummary(219200, [100000, 50000, 69200]);
     expect(settled.status).toBe('Paid');
     expect(settled.remainingBalance).toBe('0.00');
+  });
+
+  it('splits monthly installment and auction payout 50/50 for joint slot holders', () => {
+    expect(calculateMemberShare('17200.00', false)).toBe('17200.00');
+    expect(calculateMemberShare('17200.00', true)).toBe('8600.00');
+    expect(calculateMemberShare('152800.00', true)).toBe('76400.00');
+    expect(calculateMemberShare('31933.33', true)).toBe('15966.67');
+
+    // Co-member remaining balance caps at the slot's remaining balance
+    expect(calculateMemberRemaining('8600.00', '0.00', '17200.00')).toBe('8600.00');
+    expect(calculateMemberRemaining('8600.00', '8600.00', '8600.00')).toBe('0.00');
+    expect(calculateMemberRemaining('8600.00', '0.00', '8600.00')).toBe('8600.00');
+    expect(calculateMemberRemaining('8600.00', '3000.00', '14200.00')).toBe('5600.00');
+    expect(calculateMemberRemaining('8600.00', '0.00', '0.00')).toBe('0.00');
   });
 });

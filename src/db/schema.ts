@@ -107,6 +107,7 @@ export const chitGroups = pgTable(
       .notNull()
       .default('2000.00'),
     interestRate: numeric('interest_rate', { precision: 5, scale: 2 }).notNull().default('1.40'),
+    chitType: text('chit_type').notNull().default('auction'), // 'auction' | 'fixed'
     status: text('status').notNull().default('Upcoming'), // 'Upcoming' | 'Registration Open' | 'Active' | 'Completed' | 'Closed'
     isArchived: boolean('is_archived').notNull().default(false),
     notes: text('notes').notNull().default(''),
@@ -122,6 +123,7 @@ export const chitGroups = pgTable(
     check('chit_groups_due_day_range', sql`${table.monthlyDueDay} BETWEEN 1 AND 28`),
     check('chit_groups_auction_day_range', sql`${table.auctionDay} BETWEEN 1 AND 28`),
     check('chit_groups_commission_nonneg', sql`${table.ownerCommission} >= 0`),
+    check('chit_groups_type_check', sql`${table.chitType} IN ('auction', 'fixed')`),
     check(
       'chit_groups_status_check',
       sql`${table.status} IN ('Upcoming', 'Registration Open', 'Active', 'Completed', 'Closed')`,
@@ -206,6 +208,8 @@ export const auctions = pgTable(
     monthlyPayPerSlot: numeric('monthly_pay_per_slot', { precision: 14, scale: 2 }),
     ownerCommission: numeric('owner_commission', { precision: 14, scale: 2 }),
     cashInHand: numeric('cash_in_hand', { precision: 14, scale: 2 }),
+    winningBidAmount: numeric('winning_bid_amount', { precision: 14, scale: 2 }),
+    extractedBidsJson: text('extracted_bids_json'),
     remarks: text('remarks').notNull().default(''),
     finalizedBy: uuid('finalized_by').references(() => profiles.id, { onDelete: 'set null' }),
     finalizedAt: timestamp('finalized_at', { withTimezone: true }),

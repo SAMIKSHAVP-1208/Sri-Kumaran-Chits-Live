@@ -1,11 +1,37 @@
 export type UserRole = 'owner' | 'admin' | 'customer';
 export type ProfileStatus = 'active' | 'pending' | 'suspended';
 export type ChitStatus = 'Upcoming' | 'Registration Open' | 'Active' | 'Completed' | 'Closed';
+export type ChitType = 'auction' | 'fixed';
 export type MembershipStatus = 'Active' | 'Pending' | 'Completed' | 'Withdrawn';
 export type AuctionStatus = 'Scheduled' | 'Finalized';
 export type PaymentMethod = 'Cash' | 'UPI' | 'Bank Transfer' | 'Other';
 export type PaymentStatus = 'Paid' | 'Partially Paid' | 'Not Paid' | 'Overdue';
 export type PayoutStatus = 'Pending' | 'Partially Paid' | 'Paid';
+
+export interface ExtractedBidItem {
+  participantName: string;
+  rawAmount: number;
+  discountAmount: number;
+  rawLine?: string;
+  matchedMembershipId: string | null;
+  matchedSlotNumber: number | null;
+  matchedMemberName: string | null;
+  confidence: 'high' | 'medium' | 'low' | 'none';
+  score: number;
+  alreadyWon?: boolean;
+  isJoint?: boolean;
+}
+
+export interface ParsedAuctionProofResult {
+  bidMode: 'discount' | 'payout';
+  notes: string;
+  bids: ExtractedBidItem[];
+  winningBidIndex: number;
+  suggestedWinningMembershipId: string | null;
+  suggestedWinningBidAmount: string | null;
+  allBidsSummary: string;
+  preview: AuctionItem['preview'] | null;
+}
 
 export interface BusinessSettings {
   id: string;
@@ -68,6 +94,7 @@ export interface MembershipItem {
   chitAmount?: string;
   durationMonths?: number;
   chitStatus?: ChitStatus;
+  chitType?: ChitType;
   membershipNumber: number;
   joiningDate: string;
   status: MembershipStatus;
@@ -89,6 +116,7 @@ export interface ChitGroupItem {
   auctionDay: number;
   ownerCommission: string;
   interestRate: string;
+  chitType: ChitType;
   status: ChitStatus;
   isArchived: boolean;
   notes: string;
@@ -104,6 +132,7 @@ export interface AuctionItem {
   id: string;
   chitGroupId: string;
   chitGroupName: string;
+  chitType: ChitType;
   chitAmount: string;
   totalSlots: number;
   durationMonths: number;
@@ -127,12 +156,15 @@ export interface AuctionItem {
   monthlyPayPerSlot: string | null;
   ownerCommission: string | null;
   cashInHand: string | null;
+  winningBidAmount: string | null;
+  extractedBids: ExtractedBidItem[];
   remarks: string;
   finalizedAt: string | null;
   preview: {
     interestAmount: string;
     discountMultiplier: number;
     discountAmount: string;
+    dividendPerSlot?: string;
     afterDiscountAmount: string;
     monthlyPayPerSlot: string;
     ownerCommission: string;
@@ -179,6 +211,7 @@ export interface MembershipCollectionRow {
     slotPosition: number;
   }>;
   expectedAmount: string;
+  perMemberExpectedAmount?: string;
   totalPaid: string;
   remainingBalance: string;
   excessAmount: string;
@@ -222,7 +255,9 @@ export interface WinnerPayoutSummaryRow {
     fullName: string;
     phone: string;
   }>;
+  isJoint?: boolean;
   cashInHand: string;
+  perMemberCashInHand?: string;
   totalPaid: string;
   remainingBalance: string;
   excessAmount: string;

@@ -12,6 +12,7 @@ import type {
   PaymentEntry,
   WinnerPayoutSummaryRow,
 } from '../../types';
+import { calculateMemberShare } from '../../utils/chitCalculations';
 import {
   formatDate,
   formatINR,
@@ -408,9 +409,16 @@ export function AdminCollectionsPage() {
                           <p className="text-sm font-medium text-slate-900">
                             {row.chitGroupName} · Month {row.monthNumber}
                           </p>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            {formatMembershipLabel(row.membershipNumber)} — {row.winnerNames} ·{' '}
-                            {formatDate(row.auctionDate)}
+                          <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                            <span>{formatMembershipLabel(row.membershipNumber)}</span>
+                            {(row.isJoint || row.winnerCustomers.length === 2) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                                Joint · 50/50
+                              </span>
+                            )}
+                            <span>
+                              — {row.winnerNames} · {formatDate(row.auctionDate)}
+                            </span>
                           </p>
                         </div>
                       </button>
@@ -421,6 +429,15 @@ export function AdminCollectionsPage() {
                           <span className="tabular-money font-medium text-slate-900">
                             {formatINR(row.cashInHand)}
                           </span>
+                          {(row.isJoint || row.winnerCustomers.length === 2) && (
+                            <span className="block text-[11px] text-blue-700 tabular-money">
+                              {formatINR(
+                                row.perMemberCashInHand ??
+                                  calculateMemberShare(row.cashInHand, true),
+                              )}{' '}
+                              each
+                            </span>
+                          )}
                         </div>
                         <div className="text-right">
                           <span className="text-xs text-slate-500 block">Disbursed</span>
@@ -579,9 +596,14 @@ function CollectionLedgerRows({
           </button>
         </td>
         <td className="py-3.5 px-4">
-          <p className="font-medium text-slate-900">
-            {formatMembershipLabel(row.membershipNumber)} ·{' '}
-            {row.customers.map((c) => c.fullName).join(' & ')}
+          <p className="font-medium text-slate-900 flex flex-wrap items-center gap-1.5">
+            <span>{formatMembershipLabel(row.membershipNumber)}</span>
+            {row.isJoint && (
+              <span className="inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                Joint · 50/50
+              </span>
+            )}
+            <span>· {row.customers.map((c) => c.fullName).join(' & ')}</span>
           </p>
           <p className="text-xs text-slate-500 mt-0.5">
             {row.isJoint ? 'Joint Slot (2 members)' : 'Individual'} · {row.payments.length} entr
@@ -590,6 +612,14 @@ function CollectionLedgerRows({
         </td>
         <td className="py-3.5 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
           {formatINR(row.expectedAmount)}
+          {row.isJoint && (
+            <span className="block text-[11px] text-blue-700">
+              {formatINR(
+                row.perMemberExpectedAmount ?? calculateMemberShare(row.expectedAmount, true),
+              )}{' '}
+              each
+            </span>
+          )}
         </td>
         <td className="py-3.5 px-4 text-right tabular-money font-medium text-emerald-700 whitespace-nowrap">
           {formatINR(row.totalPaid)}
