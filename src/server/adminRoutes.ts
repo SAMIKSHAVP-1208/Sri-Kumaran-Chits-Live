@@ -1413,6 +1413,119 @@ router.post('/customers/:id/toggle-active', async (req: AuthRequest, res) => {
   }
 });
 
+export async function handleDeleteCustomer(req: AuthRequest, res: import('express').Response) {
+  try {
+    const customerId = String(req.params['id'] ?? '');
+    if (!isValidUuid(customerId)) {
+      res.status(400).json({ error: 'Invalid member reference.' });
+      return;
+    }
+
+    const deletedInfo = await db.transaction(async (tx) => {
+      const [existing] = await tx
+        .select({
+          id: customers.id,
+          fullName: customers.fullName,
+          phone: customers.phone,
+        })
+        .from(customers)
+        .where(eq(customers.id, customerId))
+        .for('update')
+        .limit(1);
+
+      if (!existing) {
+        throw new Error('NOT_FOUND:Member not found.');
+      }
+
+      // Check all chit group enrollments (active or historical)
+      const enrolledRows = await tx
+        .select({
+          membershipId: memberships.id,
+          membershipNumber: memberships.membershipNumber,
+          membershipStatus: memberships.status,
+          chitGroupName: chitGroups.name,
+        })
+        .from(membershipCustomers)
+        .innerJoin(memberships, eq(membershipCustomers.membershipId, memberships.id))
+        .innerJoin(chitGroups, eq(memberships.chitGroupId, chitGroups.id))
+        .where(eq(membershipCustomers.customerId, customerId));
+
+      if (enrolledRows.length > 0) {
+        const groupList = [...new Set(enrolledRows.map((r) => `"${r.chitGroupName}"`))].join(', ');
+        throw new Error(
+          `CONFLICT:Cannot permanently delete "${existing.fullName}" because they are enrolled in ${groupList}. Please remove them from the chit group${enrolledRows.length > 1 ? 's' : ''} first.`,
+        );
+      }
+
+      // Check recorded payments made by this customer
+      const [paymentRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(paymentRecords)
+        .where(eq(paymentRecords.paidByCustomerId, customerId));
+
+      const paymentCount = Number(paymentRow?.count ?? 0);
+      if (paymentCount > 0) {
+        throw new Error(
+          `CONFLICT:Cannot permanently delete "${existing.fullName}" because they have ${paymentCount} recorded payment${paymentCount === 1 ? '' : 's'}. Deactivate this member instead to preserve financial records.`,
+        );
+      }
+
+      // Check recorded payouts paid to this customer
+      const [payoutRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(payoutRecords)
+        .where(eq(payoutRecords.paidToCustomerId, customerId));
+
+      const payoutCount = Number(payoutRow?.count ?? 0);
+      if (payoutCount > 0) {
+        throw new Error(
+          `CONFLICT:Cannot permanently delete "${existing.fullName}" because they have ${payoutCount} recorded payout${payoutCount === 1 ? '' : 's'}. Deactivate this member instead to preserve financial records.`,
+        );
+      }
+
+      // Unlink any customer portal accounts (reset customer role to pending; preserve admin/owner roles if linked)
+      await tx
+        .update(profiles)
+        .set({ customerId: null, status: 'pending', updatedAt: new Date() })
+        .where(and(eq(profiles.customerId, customerId), eq(profiles.role, 'customer')));
+
+      await tx
+        .update(profiles)
+        .set({ customerId: null, updatedAt: new Date() })
+        .where(eq(profiles.customerId, customerId));
+
+      await tx.delete(customers).where(eq(customers.id, customerId));
+
+      return existing;
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'DELETE_CUSTOMER',
+      entityType: 'customer',
+      entityId: deletedInfo.id,
+      summary: `Permanently deleted member "${deletedInfo.fullName}" (${deletedInfo.phone}).`,
+    });
+
+    res.json({ ok: true, deletedId: deletedInfo.id });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to permanently delete member.');
+  }
+}
+
+router.delete('/customers/:id', handleDeleteCustomer);
+router.delete('/members/:id', handleDeleteCustomer);
+
 // ---------- PENDING CUSTOMER LOGINS ----------
 router.get('/pending-logins', async (_req: AuthRequest, res) => {
   try {
@@ -1920,38 +2033,66 @@ router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest,
         .where(eq(membershipCustomers.membershipId, membershipId))
         .orderBy(asc(membershipCustomers.slotPosition));
 
-      if (existingLinks.length <= 1) {
-        throw new Error(
-          'CONFLICT:Cannot remove the only customer from a membership slot. Mark the membership as Withdrawn instead.',
-        );
-      }
-
       const [cust] = await tx
         .select({ fullName: customers.fullName })
         .from(customers)
         .where(eq(customers.id, customerId))
         .limit(1);
 
-      const deleted = await tx
+      const isAssigned = existingLinks.some((l) => l.customerId === customerId);
+      if (!isAssigned) {
+        throw new Error('NOT_FOUND:Customer is not assigned to this membership slot.');
+      }
+
+      if (existingLinks.length <= 1) {
+        const [payRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(paymentRecords)
+          .where(eq(paymentRecords.membershipId, membershipId));
+        const [payoutRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(payoutRecords)
+          .where(eq(payoutRecords.membershipId, membershipId));
+        const [winRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(auctions)
+          .where(eq(auctions.winningMembershipId, membershipId));
+
+        if (
+          Number(payRow?.count ?? 0) > 0 ||
+          Number(payoutRow?.count ?? 0) > 0 ||
+          Number(winRow?.count ?? 0) > 0
+        ) {
+          throw new Error(
+            'CONFLICT:Cannot remove the only member from a slot that has recorded payments, payouts, or an auction win. Mark the membership as Withdrawn instead.',
+          );
+        }
+
+        await tx.delete(memberships).where(eq(memberships.id, membershipId));
+
+        return {
+          customerName: cust?.fullName ?? 'Member',
+          membershipNumber: mRow.membership_number,
+          groupName: mRow.group_name,
+          slotDeleted: true,
+        };
+      }
+
+      await tx
         .delete(membershipCustomers)
         .where(
           and(
             eq(membershipCustomers.membershipId, membershipId),
             eq(membershipCustomers.customerId, customerId),
           ),
-        )
-        .returning();
-
-      if (!deleted[0]) {
-        throw new Error('NOT_FOUND:Customer is not assigned to this membership slot.');
-      }
+        );
 
       // Ensure the remaining member stays primary without disturbing slot ownership
       const remaining = existingLinks.find((l) => l.customerId !== customerId);
       if (remaining) {
         await tx
           .update(membershipCustomers)
-          .set({ isPrimary: true })
+          .set({ isPrimary: true, slotPosition: 1 })
           .where(eq(membershipCustomers.id, remaining.id));
       }
 
@@ -1959,18 +2100,21 @@ router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest,
         customerName: cust?.fullName ?? 'Member',
         membershipNumber: mRow.membership_number,
         groupName: mRow.group_name,
+        slotDeleted: false,
       };
     });
 
     await recordAuditLog({
       actor: req.profile,
-      action: 'REMOVE_JOINT_CUSTOMER',
+      action: info.slotDeleted ? 'REMOVE_MEMBERSHIP_SLOT' : 'REMOVE_JOINT_CUSTOMER',
       entityType: 'membership',
       entityId: membershipId,
-      summary: `Removed "${info.customerName}" from "${info.groupName}" Member #${info.membershipNumber}. Remaining co-member retains the slot.`,
+      summary: info.slotDeleted
+        ? `Removed "${info.customerName}" and freed Slot #${info.membershipNumber} in "${info.groupName}".`
+        : `Removed "${info.customerName}" from "${info.groupName}" Slot #${info.membershipNumber}. Remaining co-member retains the slot.`,
     });
 
-    res.json({ ok: true });
+    res.json({ ok: true, slotDeleted: info.slotDeleted });
   } catch (error) {
     if (error instanceof Error) {
       if (error.message.startsWith('NOT_FOUND:')) {
@@ -2059,6 +2203,415 @@ router.put('/memberships/:id', async (req: AuthRequest, res) => {
     handleDbError(res, error, 'Unable to update membership.');
   }
 });
+
+export async function handleReassignSlot(req: AuthRequest, res: import('express').Response) {
+  try {
+    const membershipId = String(req.params['enrollmentId'] ?? req.params['id'] ?? '');
+    const paramGroupId = req.params['groupId'] ? String(req.params['groupId']) : null;
+
+    if (!isValidUuid(membershipId) || (paramGroupId && !isValidUuid(paramGroupId))) {
+      res.status(400).json({ error: 'Invalid slot or chit group reference.' });
+      return;
+    }
+
+    const body = req.body as {
+      slotNumber?: number | string;
+      membershipNumber?: number | string;
+      membershipType?: string;
+      customerId?: string;
+    };
+
+    const rawSlot = body.slotNumber ?? body.membershipNumber;
+    const targetSlotNumber = Number(rawSlot);
+    if (!Number.isInteger(targetSlotNumber) || targetSlotNumber < 1) {
+      res.status(400).json({ error: 'Please choose a valid whole slot number.' });
+      return;
+    }
+
+    const rawType = (body.membershipType ?? '').trim().toLowerCase();
+    if (rawType !== 'individual' && rawType !== 'joint') {
+      res.status(400).json({ error: 'Membership type must be Individual or Joint.' });
+      return;
+    }
+    const targetType = rawType as 'individual' | 'joint';
+
+    const requestedCustomerId = body.customerId ? String(body.customerId).trim() : null;
+    if (requestedCustomerId && !isValidUuid(requestedCustomerId)) {
+      res.status(400).json({ error: 'Invalid customer reference.' });
+      return;
+    }
+
+    const result = await db.transaction(async (tx) => {
+      const [sourceMembership] = await tx
+        .select()
+        .from(memberships)
+        .where(eq(memberships.id, membershipId))
+        .limit(1);
+
+      if (!sourceMembership) {
+        throw new Error('NOT_FOUND:Membership slot not found.');
+      }
+      if (paramGroupId && sourceMembership.chitGroupId !== paramGroupId) {
+        throw new Error('NOT_FOUND:Membership slot does not belong to this chit group.');
+      }
+
+      // Serialize slot edits within this chit group
+      const [group] = await tx
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.id, sourceMembership.chitGroupId))
+        .for('update')
+        .limit(1);
+
+      if (!group) {
+        throw new Error('NOT_FOUND:Chit group not found.');
+      }
+      if (targetSlotNumber > group.totalSlots) {
+        throw new Error(`BAD_REQUEST:Slot number must be between 1 and ${group.totalSlots}.`);
+      }
+
+      const sourceLinks = await tx
+        .select()
+        .from(membershipCustomers)
+        .where(eq(membershipCustomers.membershipId, sourceMembership.id))
+        .orderBy(asc(membershipCustomers.slotPosition));
+
+      if (sourceLinks.length === 0) {
+        throw new Error('CONFLICT:This membership slot has no assigned members.');
+      }
+
+      const movingLink = requestedCustomerId
+        ? sourceLinks.find((l) => l.customerId === requestedCustomerId)
+        : sourceLinks.length === 1
+          ? sourceLinks[0]
+          : null;
+
+      if (requestedCustomerId && !movingLink) {
+        throw new Error('NOT_FOUND:Selected member is not assigned to this slot.');
+      }
+
+      const movingCustomerName = movingLink
+        ? ((
+            await tx
+              .select({ fullName: customers.fullName })
+              .from(customers)
+              .where(eq(customers.id, movingLink.customerId))
+              .limit(1)
+          )[0]?.fullName ?? 'Member')
+        : null;
+
+      const fromSlotNumber = sourceMembership.membershipNumber;
+
+      // Case 1: Staying on the same slot number
+      if (targetSlotNumber === fromSlotNumber) {
+        if (targetType === 'individual' && sourceLinks.length > 1) {
+          throw new Error(
+            `CONFLICT:Slot #${fromSlotNumber} currently has 2 joint co-members. Reassign or remove the other co-member first before switching to Individual.`,
+          );
+        }
+
+        await tx
+          .update(memberships)
+          .set({ updatedAt: new Date() })
+          .where(eq(memberships.id, sourceMembership.id));
+
+        const message =
+          targetType === 'joint' && sourceLinks.length === 1
+            ? `Slot #${fromSlotNumber} is open for sharing — you can now assign a second co-member to Slot #${fromSlotNumber} for a 50/50 split.`
+            : `Slot #${fromSlotNumber} saved as ${targetType === 'joint' ? 'Joint / Shared (50-50)' : 'Individual'}.`;
+
+        return {
+          membershipId: sourceMembership.id,
+          slotNumber: fromSlotNumber,
+          groupName: group.name,
+          isJoint: sourceLinks.length === 2,
+          message,
+          auditSummary: `Confirmed ${movingCustomerName ?? `Slot #${fromSlotNumber}`} on Slot #${fromSlotNumber} (${targetType}) in "${group.name}".`,
+        };
+      }
+
+      // Look up target slot
+      const [targetMembership] = await tx
+        .select()
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.chitGroupId, group.id),
+            eq(memberships.membershipNumber, targetSlotNumber),
+          ),
+        )
+        .limit(1);
+
+      const targetLinks = targetMembership
+        ? await tx
+            .select()
+            .from(membershipCustomers)
+            .where(eq(membershipCustomers.membershipId, targetMembership.id))
+            .orderBy(asc(membershipCustomers.slotPosition))
+        : [];
+
+      // Case 2: Target slot is empty
+      if (!targetMembership) {
+        // Moving the whole slot (either individual member, or 2-person joint slot when no specific customerId was passed)
+        if (sourceLinks.length === 1 || !movingLink) {
+          if (sourceLinks.length > 1 && targetType === 'individual') {
+            throw new Error(
+              'CONFLICT:Select a specific co-member to move as Individual into an empty slot.',
+            );
+          }
+
+          await tx
+            .update(memberships)
+            .set({ membershipNumber: targetSlotNumber, updatedAt: new Date() })
+            .where(eq(memberships.id, sourceMembership.id));
+
+          const message =
+            targetType === 'joint' && sourceLinks.length === 1
+              ? `Moved ${movingCustomerName} from Slot #${fromSlotNumber} to Slot #${targetSlotNumber}. You can now add a second co-member to share Slot #${targetSlotNumber} (50/50).`
+              : `Moved ${movingCustomerName ?? `Slot #${fromSlotNumber}`} from Slot #${fromSlotNumber} to Slot #${targetSlotNumber}.`;
+
+          return {
+            membershipId: sourceMembership.id,
+            slotNumber: targetSlotNumber,
+            groupName: group.name,
+            isJoint: sourceLinks.length === 2,
+            message,
+            auditSummary: `Reassigned ${movingCustomerName ?? 'joint slot'} from Slot #${fromSlotNumber} to Slot #${targetSlotNumber} in "${group.name}".`,
+          };
+        }
+
+        // Splitting 1 co-member out of a 2-person joint slot into an empty slot
+        const [winRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(auctions)
+          .where(eq(auctions.winningMembershipId, sourceMembership.id));
+        if (Number(winRow?.count ?? 0) > 0) {
+          throw new Error(
+            `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because this joint slot has already won an auction.`,
+          );
+        }
+
+        const [payRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(paymentRecords)
+          .where(
+            and(
+              eq(paymentRecords.membershipId, sourceMembership.id),
+              eq(paymentRecords.paidByCustomerId, movingLink.customerId),
+            ),
+          );
+        const [payoutRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(payoutRecords)
+          .where(
+            and(
+              eq(payoutRecords.membershipId, sourceMembership.id),
+              eq(payoutRecords.paidToCustomerId, movingLink.customerId),
+            ),
+          );
+
+        if (Number(payRow?.count ?? 0) > 0 || Number(payoutRow?.count ?? 0) > 0) {
+          throw new Error(
+            `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because they already have recorded payments or payouts on that slot.`,
+          );
+        }
+
+        const [createdSlot] = await tx
+          .insert(memberships)
+          .values({
+            chitGroupId: group.id,
+            membershipNumber: targetSlotNumber,
+            joiningDate: sourceMembership.joiningDate,
+            status: sourceMembership.status,
+            notes: '',
+          })
+          .returning();
+
+        await tx
+          .update(membershipCustomers)
+          .set({ membershipId: createdSlot.id, slotPosition: 1, isPrimary: true })
+          .where(eq(membershipCustomers.id, movingLink.id));
+
+        const remaining = sourceLinks.find((l) => l.id !== movingLink.id);
+        if (remaining) {
+          await tx
+            .update(membershipCustomers)
+            .set({ slotPosition: 1, isPrimary: true })
+            .where(eq(membershipCustomers.id, remaining.id));
+        }
+
+        return {
+          membershipId: createdSlot.id,
+          slotNumber: targetSlotNumber,
+          groupName: group.name,
+          isJoint: false,
+          message:
+            targetType === 'joint'
+              ? `Moved ${movingCustomerName} from Slot #${fromSlotNumber} to Slot #${targetSlotNumber} (open for a second joint co-member).`
+              : `Moved ${movingCustomerName} from Slot #${fromSlotNumber} to Slot #${targetSlotNumber} as an Individual member.`,
+          auditSummary: `Split ${movingCustomerName} from joint Slot #${fromSlotNumber} into Slot #${targetSlotNumber} (${targetType}) in "${group.name}".`,
+        };
+      }
+
+      // Case 3: Target slot is already occupied
+      if (targetMembership.status === 'Withdrawn') {
+        throw new Error(
+          `CONFLICT:Slot #${targetSlotNumber} is marked Withdrawn. Choose another slot number.`,
+        );
+      }
+
+      if (targetLinks.length >= MAX_CUSTOMERS_PER_SLOT) {
+        throw new Error(
+          `CONFLICT:Slot #${targetSlotNumber} already has ${MAX_CUSTOMERS_PER_SLOT} joint co-members (maximum reached). Choose another slot.`,
+        );
+      }
+
+      if (targetType === 'individual') {
+        throw new Error(
+          `CONFLICT:Slot #${targetSlotNumber} is already occupied. Choose an empty slot for an Individual membership, or select Joint / Shared (50-50) to share Slot #${targetSlotNumber}.`,
+        );
+      }
+
+      if (!movingLink) {
+        throw new Error(
+          `CONFLICT:Select a specific co-member to merge into Slot #${targetSlotNumber} (maximum ${MAX_CUSTOMERS_PER_SLOT} co-members per shared slot).`,
+        );
+      }
+
+      if (targetLinks.some((l) => l.customerId === movingLink.customerId)) {
+        throw new Error(
+          `CONFLICT:${movingCustomerName} is already assigned to Slot #${targetSlotNumber}.`,
+        );
+      }
+
+      // Guard against orphaning auctions, payments, or payouts on the old slot
+      const [winRow] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(auctions)
+        .where(eq(auctions.winningMembershipId, sourceMembership.id));
+      if (Number(winRow?.count ?? 0) > 0) {
+        throw new Error(
+          `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because Slot #${fromSlotNumber} has already won an auction.`,
+        );
+      }
+
+      if (sourceLinks.length === 1) {
+        const [payRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(paymentRecords)
+          .where(eq(paymentRecords.membershipId, sourceMembership.id));
+        const [payoutRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(payoutRecords)
+          .where(eq(payoutRecords.membershipId, sourceMembership.id));
+        if (Number(payRow?.count ?? 0) > 0 || Number(payoutRow?.count ?? 0) > 0) {
+          throw new Error(
+            `CONFLICT:Cannot merge Slot #${fromSlotNumber} into Slot #${targetSlotNumber} because Slot #${fromSlotNumber} already has recorded payments or payouts.`,
+          );
+        }
+      } else {
+        const [payRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(paymentRecords)
+          .where(
+            and(
+              eq(paymentRecords.membershipId, sourceMembership.id),
+              eq(paymentRecords.paidByCustomerId, movingLink.customerId),
+            ),
+          );
+        const [payoutRow] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(payoutRecords)
+          .where(
+            and(
+              eq(payoutRecords.membershipId, sourceMembership.id),
+              eq(payoutRecords.paidToCustomerId, movingLink.customerId),
+            ),
+          );
+        if (Number(payRow?.count ?? 0) > 0 || Number(payoutRow?.count ?? 0) > 0) {
+          throw new Error(
+            `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because they already have recorded payments or payouts on that slot.`,
+          );
+        }
+      }
+
+      const openPosition = targetLinks.some((l) => l.slotPosition === 1) ? 2 : 1;
+      await tx
+        .update(membershipCustomers)
+        .set({
+          membershipId: targetMembership.id,
+          slotPosition: openPosition,
+          isPrimary: false,
+        })
+        .where(eq(membershipCustomers.id, movingLink.id));
+
+      await tx
+        .update(memberships)
+        .set({ updatedAt: new Date() })
+        .where(eq(memberships.id, targetMembership.id));
+
+      if (sourceLinks.length === 1) {
+        await tx.delete(memberships).where(eq(memberships.id, sourceMembership.id));
+      } else {
+        const remaining = sourceLinks.find((l) => l.id !== movingLink.id);
+        if (remaining) {
+          await tx
+            .update(membershipCustomers)
+            .set({ slotPosition: 1, isPrimary: true })
+            .where(eq(membershipCustomers.id, remaining.id));
+        }
+      }
+
+      return {
+        membershipId: targetMembership.id,
+        slotNumber: targetSlotNumber,
+        groupName: group.name,
+        isJoint: true,
+        message:
+          sourceLinks.length === 1
+            ? `Moved ${movingCustomerName} into Slot #${targetSlotNumber} as a Joint (50/50) co-member. Slot #${fromSlotNumber} is now open.`
+            : `Moved ${movingCustomerName} from Slot #${fromSlotNumber} to share Slot #${targetSlotNumber} (Joint 50/50).`,
+        auditSummary: `Moved ${movingCustomerName} from Slot #${fromSlotNumber} into shared Joint Slot #${targetSlotNumber} in "${group.name}".`,
+      };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'REASSIGN_SLOT',
+      entityType: 'membership',
+      entityId: result.membershipId,
+      summary: result.auditSummary,
+    });
+
+    res.json({
+      ok: true,
+      membershipId: result.membershipId,
+      slotNumber: result.slotNumber,
+      isJoint: result.isJoint,
+      message: result.message,
+    });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('BAD_REQUEST:')) {
+        res.status(400).json({ error: error.message.slice('BAD_REQUEST:'.length) });
+        return;
+      }
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to update slot assignment.');
+  }
+}
+
+router.patch('/memberships/:id', handleReassignSlot);
+router.patch('/enrollments/:id', handleReassignSlot);
+router.patch('/chit-groups/:groupId/members/:enrollmentId', handleReassignSlot);
 
 // ---------- MONTHLY AUCTIONS ----------
 router.get('/auctions', async (req: AuthRequest, res) => {

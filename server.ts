@@ -12,8 +12,11 @@ import {
   uploadedFiles,
 } from './src/db/schema.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
-import adminRoutes from './src/server/adminRoutes.ts';
+import { requireAdmin, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import adminRoutes, {
+  handleDeleteCustomer,
+  handleReassignSlot,
+} from './src/server/adminRoutes.ts';
 import customerRoutes from './src/server/customerRoutes.ts';
 import {
   getOrCreateBusinessSettings,
@@ -384,6 +387,14 @@ async function startServer() {
   });
 
   app.use('/api/admin', adminRoutes);
+  app.patch('/api/enrollments/:id', requireAuth, requireAdmin, handleReassignSlot);
+  app.patch(
+    '/api/chit-groups/:groupId/members/:enrollmentId',
+    requireAuth,
+    requireAdmin,
+    handleReassignSlot,
+  );
+  app.delete('/api/members/:id', requireAuth, requireAdmin, handleDeleteCustomer);
   app.use('/api/customer', customerRoutes);
 
   // Unknown API route returns JSON 404 instead of SPA HTML

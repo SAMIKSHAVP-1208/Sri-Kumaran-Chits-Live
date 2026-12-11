@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Pencil, Plus, Search, UserCheck, UserX } from 'lucide-react';
+import { Pencil, Plus, Search, Trash2, UserCheck, UserX } from 'lucide-react';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Modal } from '../../components/Modal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
-import { ApiError, apiGet, apiPost, apiPut } from '../../services/api';
+import { ApiError, apiDelete, apiGet, apiPost, apiPut } from '../../services/api';
 import type { CustomerSummary, MembershipItem, PendingLoginItem } from '../../types';
 import {
   formatDate,
@@ -68,6 +68,10 @@ export function MembersPage() {
   // Toggle active confirmation
   const [toggleTarget, setToggleTarget] = useState<CustomerSummary | null>(null);
   const [toggleBusy, setToggleBusy] = useState(false);
+
+  // Permanent delete confirmation
+  const [deleteTarget, setDeleteTarget] = useState<CustomerSummary | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   // Approve pending login modal
   const [approvingLogin, setApprovingLogin] = useState<PendingLoginItem | null>(null);
@@ -186,6 +190,26 @@ export function MembersPage() {
       setToggleTarget(null);
     } finally {
       setToggleBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiDelete(`/api/members/${deleteTarget.id}`);
+      setSuccess(
+        `Permanently deleted "${deleteTarget.fullName}" from the member directory.`,
+      );
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to permanently delete member.');
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -385,6 +409,7 @@ export function MembersPage() {
                           <button
                             type="button"
                             onClick={() => openEdit(c)}
+                            title={`Edit ${c.fullName}`}
                             aria-label={`Edit ${c.fullName}`}
                             className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
                           >
@@ -393,6 +418,7 @@ export function MembersPage() {
                           <button
                             type="button"
                             onClick={() => setToggleTarget(c)}
+                            title={c.isActive ? `Deactivate ${c.fullName}` : `Reactivate ${c.fullName}`}
                             aria-label={c.isActive ? `Deactivate ${c.fullName}` : `Reactivate ${c.fullName}`}
                             className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-slate-100 rounded-md cursor-pointer"
                           >
@@ -401,6 +427,16 @@ export function MembersPage() {
                             ) : (
                               <UserCheck className="w-3.5 h-3.5" />
                             )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(c)}
+                            title={`Permanently delete ${c.fullName}`}
+                            aria-label={`Delete ${c.fullName}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-600 hover:text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
                           </button>
                         </div>
                       </td>
@@ -871,6 +907,21 @@ export function MembersPage() {
             : `Reactivate "${toggleTarget?.fullName ?? ''}" in the customer directory?`
         }
         confirmLabel={toggleTarget?.isActive ? 'Deactivate' : 'Reactivate'}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+        busy={deleteBusy}
+        variant="danger"
+        title="Delete Member Permanently"
+        message={
+          deleteTarget
+            ? `Are you sure you want to permanently delete "${deleteTarget.fullName}"? This cannot be undone and will unlink any connected customer portal account. Members who are enrolled in a chit group or have payment records cannot be deleted until removed from their group.`
+            : ''
+        }
+        confirmLabel="Delete Permanently"
       />
     </div>
   );

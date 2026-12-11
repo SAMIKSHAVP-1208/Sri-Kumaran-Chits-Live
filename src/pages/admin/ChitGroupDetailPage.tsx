@@ -19,7 +19,7 @@ import { Modal } from '../../components/Modal';
 import { PaymentRecordModal } from '../../components/PaymentRecordModal';
 import { PayoutRecordModal } from '../../components/PayoutRecordModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
-import { apiDelete, apiGet, apiPost, apiPut } from '../../services/api';
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../../services/api';
 import type {
   AuctionItem,
   ChitGroupItem,
@@ -114,14 +114,29 @@ export function ChitGroupDetailPage() {
   const [addJointSaving, setAddJointSaving] = useState(false);
   const [addJointError, setAddJointError] = useState<string | null>(null);
 
-  // Remove 1 customer from joint slot confirmation
+  // Remove customer from slot confirmation (works for joint co-member or sole member with no financial records)
   const [removeJoint, setRemoveJoint] = useState<{
     membershipId: string;
     membershipNumber: number;
     customerId: string;
     customerName: string;
+    isJoint: boolean;
   } | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
+
+  // Edit / reassign slot number & share type modal
+  const [editSlotTarget, setEditSlotTarget] = useState<{
+    membershipId: string;
+    currentSlotNumber: number;
+    customerId: string;
+    customerName: string;
+    currentlyJoint: boolean;
+    coMemberName: string | null;
+  } | null>(null);
+  const [editSlotNumber, setEditSlotNumber] = useState<number>(1);
+  const [editSlotType, setEditSlotType] = useState<'individual' | 'joint'>('individual');
+  const [editSlotSaving, setEditSlotSaving] = useState(false);
+  const [editSlotError, setEditSlotError] = useState<string | null>(null);
 
   // Close group confirmation
   const [statusDialog, setStatusDialog] = useState<ChitStatus | null>(null);
@@ -384,21 +399,89 @@ export function ChitGroupDetailPage() {
     }
   };
 
+  const openEditSlotModal = (
+    membership: MembershipItem,
+    customer: { customerId: string; fullName: string },
+  ) => {
+    const coMember = membership.customers.find((c) => c.customerId !== customer.customerId) ?? null;
+    setEditSlotTarget({
+      membershipId: membership.id,
+      currentSlotNumber: membership.membershipNumber,
+      customerId: customer.customerId,
+      customerName: customer.fullName,
+      currentlyJoint: membership.customers.length >= 2,
+      coMemberName: coMember?.fullName ?? null,
+    });
+    setEditSlotNumber(membership.membershipNumber);
+    setEditSlotType(membership.customers.length >= 2 ? 'joint' : 'individual');
+    setEditSlotError(null);
+  };
+
+  const handleEditSlotTypeChange = (nextType: 'individual' | 'joint') => {
+    setEditSlotType(nextType);
+    setEditSlotError(null);
+    if (nextType === 'individual' && detail && editSlotTarget) {
+      const byNum = new Map(detail.memberships.map((m) => [m.membershipNumber, m]));
+      const chosen = byNum.get(editSlotNumber);
+      const isCurrentSoleSlot =
+        editSlotNumber === editSlotTarget.currentSlotNumber && !editSlotTarget.currentlyJoint;
+      if (chosen && !isCurrentSoleSlot) {
+        for (let n = 1; n <= detail.chitGroup.totalSlots; n++) {
+          const m = byNum.get(n);
+          const soleSelf = n === editSlotTarget.currentSlotNumber && !editSlotTarget.currentlyJoint;
+          if (!m || soleSelf) {
+            setEditSlotNumber(n);
+            break;
+          }
+        }
+      }
+    }
+  };
+
+  const handleEditSlotSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id || !editSlotTarget) return;
+    setEditSlotError(null);
+    setEditSlotSaving(true);
+    try {
+      const res = await apiPatch<{ message?: string }>(
+        `/api/chit-groups/${id}/members/${editSlotTarget.membershipId}`,
+        {
+          slotNumber: editSlotNumber,
+          membershipType: editSlotType,
+          customerId: editSlotTarget.customerId,
+        },
+      );
+      setEditSlotTarget(null);
+      setSuccess(
+        res.message ??
+          `Updated ${editSlotTarget.customerName} to ${formatMembershipLabel(editSlotNumber)}.`,
+      );
+      await loadDetail();
+    } catch (err) {
+      setEditSlotError(err instanceof Error ? err.message : 'Unable to update slot assignment.');
+    } finally {
+      setEditSlotSaving(false);
+    }
+  };
+
   const handleConfirmRemoveJoint = async () => {
     if (!removeJoint) return;
     setRemoveBusy(true);
     setError(null);
     try {
-      await apiDelete(
+      const res = await apiDelete<{ slotDeleted?: boolean }>(
         `/api/admin/memberships/${removeJoint.membershipId}/customers/${removeJoint.customerId}`,
       );
       setSuccess(
-        `Removed ${removeJoint.customerName} from ${formatMembershipLabel(removeJoint.membershipNumber)}. The remaining co-member keeps the slot.`,
+        res.slotDeleted
+          ? `Removed ${removeJoint.customerName} and freed ${formatMembershipLabel(removeJoint.membershipNumber)}.`
+          : `Removed ${removeJoint.customerName} from ${formatMembershipLabel(removeJoint.membershipNumber)}. The remaining co-member keeps the slot.`,
       );
       setRemoveJoint(null);
       await loadDetail();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to remove co-member.');
+      setError(err instanceof Error ? err.message : 'Unable to remove member from slot.');
       setRemoveJoint(null);
     } finally {
       setRemoveBusy(false);
@@ -839,7 +922,16 @@ export function ChitGroupDetailPage() {
                                 <span className="text-xs text-red-600 ml-1.5">· Inactive</span>
                               )}
                             </div>
-                            {m.customers.length === 2 && (
+                            <div className="inline-flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditSlotModal(m, c)}
+                                title={`Edit slot assignment for ${c.fullName}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:text-blue-700 hover:bg-blue-50 border border-slate-200 rounded-md cursor-pointer whitespace-nowrap"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit Slot
+                              </button>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -848,15 +940,20 @@ export function ChitGroupDetailPage() {
                                     membershipNumber: m.membershipNumber,
                                     customerId: c.customerId,
                                     customerName: c.fullName,
+                                    isJoint: m.customers.length === 2,
                                   })
                                 }
-                                title="Remove from joint slot"
+                                title={
+                                  m.customers.length === 2
+                                    ? 'Remove from joint slot'
+                                    : 'Remove member from chit group'
+                                }
                                 className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-red-700 cursor-pointer whitespace-nowrap"
                               >
                                 <UserMinus className="w-3.5 h-3.5" />
                                 Remove
                               </button>
-                            )}
+                            </div>
                           </div>
                         ))}
                       </td>
@@ -1853,16 +1950,193 @@ export function ChitGroupDetailPage() {
         payoutRow={payoutModalRow}
       />
 
+      {/* Edit / Reassign Slot Modal */}
+      <Modal
+        open={Boolean(editSlotTarget)}
+        onClose={() => setEditSlotTarget(null)}
+        title="Edit Slot Assignment"
+        subtitle={
+          editSlotTarget
+            ? `${editSlotTarget.customerName} · Currently ${formatMembershipLabel(editSlotTarget.currentSlotNumber)} (${editSlotTarget.currentlyJoint ? 'Joint 50/50' : 'Individual'})`
+            : ''
+        }
+        maxWidth="md"
+      >
+        {editSlotTarget && (() => {
+          const targetExisting = slotsByNumber.get(editSlotNumber) ?? null;
+          const isSameSlot = editSlotNumber === editSlotTarget.currentSlotNumber;
+          const willMergeIntoJoint = Boolean(
+            !isSameSlot &&
+              targetExisting &&
+              targetExisting.status !== 'Withdrawn' &&
+              targetExisting.customers.length === 1 &&
+              editSlotType === 'joint',
+          );
+          const willSplitJoint = Boolean(!isSameSlot && editSlotTarget.currentlyJoint);
+          return (
+            <form onSubmit={handleEditSlotSubmit} className="space-y-4">
+              {editSlotError && (
+                <NoticeBanner
+                  tone="error"
+                  message={editSlotError}
+                  onDismiss={() => setEditSlotError(null)}
+                />
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-2">
+                  Membership Type
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleEditSlotTypeChange('individual')}
+                    className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                      editSlotType === 'individual'
+                        ? 'border-blue-700 bg-blue-50/70 text-blue-950'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">Individual</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      100% share · 1 member per slot
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleEditSlotTypeChange('joint')}
+                    className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                      editSlotType === 'joint'
+                        ? 'border-blue-700 bg-blue-50/70 text-blue-950'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">Joint / Shared (50-50)</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Up to 2 co-members sharing 1 slot
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Slot Number (1 to {g.totalSlots})
+                </label>
+                <select
+                  value={editSlotNumber}
+                  onChange={(e) => {
+                    setEditSlotNumber(Number(e.target.value));
+                    setEditSlotError(null);
+                  }}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900"
+                >
+                  {Array.from({ length: g.totalSlots }, (_, idx) => idx + 1).map((num) => {
+                    const existing = slotsByNumber.get(num);
+                    const same = num === editSlotTarget.currentSlotNumber;
+                    let label = `${formatMembershipLabel(num)} — Empty`;
+                    let disabled = false;
+
+                    if (same && existing) {
+                      const names = existing.customers.map((c) => c.fullName).join(' & ');
+                      label = `${formatMembershipLabel(num)} — Current slot (${names})`;
+                      if (editSlotType === 'individual' && existing.customers.length >= 2) {
+                        disabled = true;
+                        label = `${formatMembershipLabel(num)} — Current joint slot (2/2 · pick an empty slot for Individual)`;
+                      }
+                    } else if (existing) {
+                      if (existing.status === 'Withdrawn') {
+                        label = `${formatMembershipLabel(num)} — Withdrawn`;
+                        disabled = true;
+                      } else if (existing.customers.length >= 2) {
+                        label = `${formatMembershipLabel(num)} — Full (2/2 joint)`;
+                        disabled = true;
+                      } else if (
+                        existing.customers.some((c) => c.customerId === editSlotTarget.customerId)
+                      ) {
+                        label = `${formatMembershipLabel(num)} — Already holds this slot`;
+                        disabled = true;
+                      } else {
+                        const holder = existing.customers[0]?.fullName ?? 'Occupied';
+                        if (editSlotType === 'joint') {
+                          label = `${formatMembershipLabel(num)} — Share 50/50 with ${holder} (1/2 filled)`;
+                        } else {
+                          label = `${formatMembershipLabel(num)} — Occupied by ${holder}`;
+                          disabled = true;
+                        }
+                      }
+                    }
+
+                    return (
+                      <option key={num} value={num} disabled={disabled}>
+                        {label}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {willMergeIntoJoint && targetExisting && (
+                <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                  {editSlotTarget.customerName} will share {formatMembershipLabel(editSlotNumber)}{' '}
+                  (50/50) with{' '}
+                  <span className="font-medium">{targetExisting.customers[0]?.fullName}</span>.
+                  {!editSlotTarget.currentlyJoint &&
+                    ` ${formatMembershipLabel(editSlotTarget.currentSlotNumber)} will become open.`}
+                </div>
+              )}
+
+              {willSplitJoint && !willMergeIntoJoint && (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                  <span className="font-medium">{editSlotTarget.coMemberName}</span> will remain on{' '}
+                  {formatMembershipLabel(editSlotTarget.currentSlotNumber)}, and{' '}
+                  <span className="font-medium">{editSlotTarget.customerName}</span> will move to{' '}
+                  {formatMembershipLabel(editSlotNumber)}.
+                </div>
+              )}
+
+              {editSlotType === 'joint' &&
+                !willMergeIntoJoint &&
+                !(isSameSlot && editSlotTarget.currentlyJoint) && (
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                    {formatMembershipLabel(editSlotNumber)} will hold 1 member until you assign or
+                    move a second co-member into it for a 50/50 split.
+                  </div>
+                )}
+
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditSlotTarget(null)}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSlotSaving}
+                  className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 cursor-pointer"
+                >
+                  {editSlotSaving ? 'Saving...' : 'Save Slot Changes'}
+                </button>
+              </div>
+            </form>
+          );
+        })()}
+      </Modal>
+
       <ConfirmDialog
         open={Boolean(removeJoint)}
         onClose={() => setRemoveJoint(null)}
         onConfirm={handleConfirmRemoveJoint}
         busy={removeBusy}
         variant="danger"
-        title="Remove Joint Co-Member"
+        title={removeJoint?.isJoint ? 'Remove Joint Co-Member' : 'Remove Member from Chit Group'}
         message={
           removeJoint
-            ? `Remove ${removeJoint.customerName} from ${formatMembershipLabel(removeJoint.membershipNumber)}? The membership slot and payment history will remain intact for the other co-member.`
+            ? removeJoint.isJoint
+              ? `Remove ${removeJoint.customerName} from ${formatMembershipLabel(removeJoint.membershipNumber)}? The membership slot and payment history will remain intact for the other co-member.`
+              : `Remove ${removeJoint.customerName} from ${formatMembershipLabel(removeJoint.membershipNumber)} and free up this slot? This is only allowed if the slot has no recorded payments, payouts, or auction wins.`
             : ''
         }
         confirmLabel="Remove Member"

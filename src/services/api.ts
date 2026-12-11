@@ -55,6 +55,14 @@ export async function apiPut<T>(url: string, body?: unknown): Promise<T> {
   return parseResponse<T>(res);
 }
 
+export async function apiPatch<T>(url: string, body?: unknown): Promise<T> {
+  const res = await authFetch(url, {
+    method: 'PATCH',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return parseResponse<T>(res);
+}
+
 export async function apiDelete<T>(url: string): Promise<T> {
   const res = await authFetch(url, { method: 'DELETE' });
   return parseResponse<T>(res);
