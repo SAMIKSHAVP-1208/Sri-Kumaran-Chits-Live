@@ -108,8 +108,10 @@ export function CustomerAuctionsPage() {
                   </td>
                   <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                     Month {a.monthNumber}
-                    {!isFixed && a.isSpecialMonth && (
-                      <span className="text-xs text-gold-600 ml-1.5">· Special</span>
+                    {a.isSpecialMonth && (
+                      <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
+                        Special
+                      </span>
                     )}
                   </td>
                   <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
@@ -123,7 +125,7 @@ export function CustomerAuctionsPage() {
                     {a.resultLabel}
                   </td>
                   <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                    {isFixed ? '—' : formatINR(a.discountAmount)}
+                    {formatINR(a.discountAmount)}
                   </td>
                   <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
                     {formatINR(a.monthlyPayPerSlot)}

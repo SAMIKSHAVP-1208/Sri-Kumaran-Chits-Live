@@ -5,6 +5,7 @@ import {
   calculateMemberShare,
   calculatePaymentSummary,
   calculatePayoutSummary,
+  generateCalculationSchedule,
   generateMonthlySchedule,
   isSpecialAuctionMonth,
 } from './chitCalculations.ts';
@@ -152,31 +153,157 @@ describe('Sri Kumaran Chits — Auction Calculation Engine (Decimal-safe)', () =
     ).toThrow();
   });
 
-  it('calculates fixed payment chit groups with zero discount, interest, and commission', () => {
-    for (const monthNumber of [1, 2, 5, 10]) {
-      const res = calculateAuction({
-        chitAmount: 200000,
-        totalSlots: 10,
-        durationMonths: 10,
-        monthNumber,
-        ownerCommission: 2000,
-        chitType: 'fixed',
-      });
+  it('calculates ₹2,00,000 / 10-slot / ₹2,000 fixed chit schedule with Months 2 & 10 special', () => {
+    const schedule = generateCalculationSchedule({
+      chitAmount: 200000,
+      totalSlots: 10,
+      durationMonths: 10,
+      ownerCommission: 2000,
+      chitType: 'fixed',
+    });
 
-      expect(res.chitType).toBe('fixed');
-      expect(res.isSpecialMonth).toBe(false);
-      expect(res.interestAmount).toBe('0.00');
-      expect(res.discountAmount).toBe('0.00');
-      expect(res.dividendPerSlot).toBe('0.00');
-      expect(res.afterDiscountAmount).toBe('200000.00');
-      expect(res.monthlyPayPerSlot).toBe('20000.00');
-      expect(res.ownerCommission).toBe('0.00');
-      expect(res.cashInHand).toBe('200000.00');
+    expect(schedule).toHaveLength(10);
+    expect(schedule.filter((r) => r.isSpecialMonth).map((r) => r.monthNumber)).toEqual([2, 10]);
+
+    // Month 1 (normal: multiplier 10)
+    const m1 = schedule[0];
+    expect(m1.chitType).toBe('fixed');
+    expect(m1.isSpecialMonth).toBe(false);
+    expect(m1.interestRate).toBe('1.40');
+    expect(m1.interestAmount).toBe('2800.00');
+    expect(m1.discountMultiplier).toBe(10);
+    expect(m1.discountAmount).toBe('28000.00');
+    expect(m1.afterDiscountAmount).toBe('172000.00');
+    expect(m1.monthlyPayPerSlot).toBe('17200.00');
+    expect(m1.jointMonthlyShare).toBe('8600.00');
+    expect(m1.ownerCommission).toBe('2000.00');
+    expect(m1.cashInHand).toBe('152800.00');
+
+    // Months 2 & 10 (special: ₹0 discount & ₹0 commission)
+    for (const idx of [1, 9]) {
+      const sp = schedule[idx];
+      expect(sp.chitType).toBe('fixed');
+      expect(sp.isSpecialMonth).toBe(true);
+      expect(sp.discountAmount).toBe('0.00');
+      expect(sp.afterDiscountAmount).toBe('200000.00');
+      expect(sp.monthlyPayPerSlot).toBe('20000.00');
+      expect(sp.jointMonthlyShare).toBe('10000.00');
+      expect(sp.ownerCommission).toBe('0.00');
+      expect(sp.cashInHand).toBe('180000.00');
+      expect(sp.jointCashInHand).toBe('90000.00');
     }
 
-    const schedule = generateMonthlySchedule('2026-01-01', 10, 10, 15, 'fixed');
-    expect(schedule).toHaveLength(10);
-    expect(schedule.every((s) => !s.isSpecialMonth)).toBe(true);
+    // Month 3 (normal: multiplier 8)
+    const m3 = schedule[2];
+    expect(m3.discountMultiplier).toBe(8);
+    expect(m3.discountAmount).toBe('22400.00');
+    expect(m3.afterDiscountAmount).toBe('177600.00');
+    expect(m3.monthlyPayPerSlot).toBe('17760.00');
+    expect(m3.jointMonthlyShare).toBe('8880.00');
+    expect(m3.ownerCommission).toBe('2000.00');
+    expect(m3.cashInHand).toBe('157840.00');
+
+    // Month 9 (normal: multiplier 2)
+    const m9 = schedule[8];
+    expect(m9.discountMultiplier).toBe(2);
+    expect(m9.discountAmount).toBe('5600.00');
+    expect(m9.afterDiscountAmount).toBe('194400.00');
+    expect(m9.monthlyPayPerSlot).toBe('19440.00');
+    expect(m9.ownerCommission).toBe('2000.00');
+    expect(m9.cashInHand).toBe('172960.00');
+
+    const dates = generateMonthlySchedule('2026-01-01', 10, 10, 15, 'fixed');
+    expect(dates.filter((s) => s.isSpecialMonth).map((s) => s.monthNumber)).toEqual([2, 10]);
+  });
+
+  it('calculates 15-month fixed chit schedule (₹3,00,000 / 15 slots / ₹2,000) with Months 2 & 15 special', () => {
+    const schedule = generateCalculationSchedule({
+      chitAmount: 300000,
+      totalSlots: 15,
+      durationMonths: 15,
+      ownerCommission: 2000,
+      chitType: 'fixed',
+    });
+
+    expect(schedule).toHaveLength(15);
+    expect(schedule.filter((r) => r.isSpecialMonth).map((r) => r.monthNumber)).toEqual([2, 15]);
+
+    expect(schedule[0].discountAmount).toBe('63000.00');
+    expect(schedule[0].afterDiscountAmount).toBe('237000.00');
+    expect(schedule[0].monthlyPayPerSlot).toBe('15800.00');
+    expect(schedule[0].jointMonthlyShare).toBe('7900.00');
+    expect(schedule[0].ownerCommission).toBe('2000.00');
+    expect(schedule[0].cashInHand).toBe('219200.00');
+
+    for (const idx of [1, 14]) {
+      expect(schedule[idx].discountAmount).toBe('0.00');
+      expect(schedule[idx].afterDiscountAmount).toBe('300000.00');
+      expect(schedule[idx].monthlyPayPerSlot).toBe('20000.00');
+      expect(schedule[idx].jointMonthlyShare).toBe('10000.00');
+      expect(schedule[idx].ownerCommission).toBe('0.00');
+      expect(schedule[idx].cashInHand).toBe('280000.00');
+    }
+
+    // Month 14 (multiplier 2): interest 4200 * 2 = 8400
+    expect(schedule[13].discountAmount).toBe('8400.00');
+    expect(schedule[13].afterDiscountAmount).toBe('291600.00');
+    expect(schedule[13].monthlyPayPerSlot).toBe('19440.00');
+    expect(schedule[13].cashInHand).toBe('270160.00');
+  });
+
+  it('calculates 20-month fixed chit schedule (₹5,00,000 / 20 slots / ₹2,000) with Months 2 & 20 special', () => {
+    const schedule = generateCalculationSchedule({
+      chitAmount: 500000,
+      totalSlots: 20,
+      durationMonths: 20,
+      ownerCommission: 2000,
+      chitType: 'fixed',
+    });
+
+    expect(schedule).toHaveLength(20);
+    expect(schedule.filter((r) => r.isSpecialMonth).map((r) => r.monthNumber)).toEqual([2, 20]);
+
+    // Month 1 (multiplier 20): interest 7000 * 20 = 140000
+    expect(schedule[0].interestAmount).toBe('7000.00');
+    expect(schedule[0].discountAmount).toBe('140000.00');
+    expect(schedule[0].afterDiscountAmount).toBe('360000.00');
+    expect(schedule[0].monthlyPayPerSlot).toBe('18000.00');
+    expect(schedule[0].jointMonthlyShare).toBe('9000.00');
+    expect(schedule[0].ownerCommission).toBe('2000.00');
+    expect(schedule[0].cashInHand).toBe('340000.00');
+
+    // Month 10 (multiplier 11): interest 7000 * 11 = 77000
+    expect(schedule[9].discountAmount).toBe('77000.00');
+    expect(schedule[9].afterDiscountAmount).toBe('423000.00');
+    expect(schedule[9].monthlyPayPerSlot).toBe('21150.00');
+    expect(schedule[9].jointMonthlyShare).toBe('10575.00');
+    expect(schedule[9].ownerCommission).toBe('2000.00');
+    expect(schedule[9].cashInHand).toBe('399850.00');
+
+    for (const idx of [1, 19]) {
+      expect(schedule[idx].discountAmount).toBe('0.00');
+      expect(schedule[idx].afterDiscountAmount).toBe('500000.00');
+      expect(schedule[idx].monthlyPayPerSlot).toBe('25000.00');
+      expect(schedule[idx].jointMonthlyShare).toBe('12500.00');
+      expect(schedule[idx].ownerCommission).toBe('0.00');
+      expect(schedule[idx].cashInHand).toBe('475000.00');
+    }
+  });
+
+  it('respects configurable owner commission and ignores customBidAmount in fixed mode', () => {
+    const res = calculateAuction({
+      chitAmount: 200000,
+      totalSlots: 10,
+      durationMonths: 10,
+      monthNumber: 1,
+      ownerCommission: 3500,
+      chitType: 'fixed',
+      customBidAmount: 50000,
+    });
+    expect(res.discountAmount).toBe('28000.00');
+    expect(res.ownerCommission).toBe('3500.00');
+    expect(res.cashInHand).toBe('151300.00');
+    expect(res.winningBidAmount).toBeNull();
   });
 
   it('calculates auction-based chit with a custom winning bid amount and dividend per slot', () => {

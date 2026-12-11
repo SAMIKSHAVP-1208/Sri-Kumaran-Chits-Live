@@ -155,7 +155,7 @@ function formatAuctionWithGroup(
       ? {
           interestAmount: a.interestAmount ?? '0.00',
           discountMultiplier:
-            chitType === 'fixed' || a.isSpecialMonth || a.winningBidAmount !== null
+            a.isSpecialMonth || a.winningBidAmount !== null
               ? 0
               : slotsCount - a.monthNumber + 1,
           discountAmount: a.discountAmount ?? '0.00',
@@ -171,14 +171,13 @@ function formatAuctionWithGroup(
           ownerCommission: a.ownerCommission ?? '0.00',
           cashInHand: a.cashInHand,
           isSpecialMonth: a.isSpecialMonth,
-          specialMonthReason:
-            chitType === 'fixed' || !a.isSpecialMonth
-              ? null
-              : a.monthNumber === 2 && (a.durationMonthsSnapshot ?? g.durationMonths) === 2
-                ? 'Second & Final Month (Special Rule)'
-                : a.monthNumber === 2
-                  ? 'Second Month (Special Rule)'
-                  : 'Final Month (Special Rule)',
+          specialMonthReason: !a.isSpecialMonth
+            ? null
+            : a.monthNumber === 2 && (a.durationMonthsSnapshot ?? g.durationMonths) === 2
+              ? 'Second & Final Month (Special Rule)'
+              : a.monthNumber === 2
+                ? 'Second Month (Special Rule)'
+                : 'Final Month (Special Rule)',
         }
       : calculateAuction({
           chitAmount: g.chitAmount,
@@ -203,9 +202,7 @@ function formatAuctionWithGroup(
     configuredCommission:
       a.status === 'Finalized' && a.ownerCommission !== null
         ? a.ownerCommission
-        : chitType === 'fixed'
-          ? '0.00'
-          : g.ownerCommission,
+        : g.ownerCommission,
     monthNumber: a.monthNumber,
     scheduledDate: a.scheduledDate,
     dueDate: a.dueDate,
@@ -214,7 +211,7 @@ function formatAuctionWithGroup(
     winningMembershipId: a.winningMembershipId,
     winningMembershipNumber,
     winningCustomersSnapshot: a.winningCustomersSnapshot,
-    isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
+    isSpecialMonth: a.status === 'Finalized' ? a.isSpecialMonth : preview.isSpecialMonth,
     chitAmountSnapshot: a.chitAmountSnapshot,
     totalSlotsSnapshot: a.totalSlotsSnapshot,
     durationMonthsSnapshot: a.durationMonthsSnapshot,
@@ -335,7 +332,7 @@ router.get('/dashboard', async (_req: AuthRequest, res) => {
           monthNumber: a.monthNumber,
           durationMonths: g.durationMonths,
           scheduledDate: a.scheduledDate,
-          isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
+          isSpecialMonth: preview.isSpecialMonth,
           monthlyPayPerSlot: preview.monthlyPayPerSlot,
           cashInHand: preview.cashInHand,
         };
@@ -511,11 +508,9 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
     const auctionDay = Number(body.auctionDay);
     const chitType = body.chitType === 'fixed' ? 'fixed' : 'auction';
     const ownerCommissionRaw =
-      chitType === 'fixed'
-        ? '0'
-        : body.ownerCommission !== undefined && body.ownerCommission !== ''
-          ? String(body.ownerCommission).trim()
-          : '2000';
+      body.ownerCommission !== undefined && body.ownerCommission !== ''
+        ? String(body.ownerCommission).trim()
+        : '2000';
     const status = String(body.status ?? 'Upcoming');
     const notes = String(body.notes ?? '').trim();
 
@@ -594,8 +589,8 @@ router.post('/chit-groups', async (req: AuthRequest, res) => {
           startDate,
           monthlyDueDay,
           auctionDay,
-          ownerCommission: chitType === 'fixed' ? '0.00' : commissionDec.toFixed(2),
-          interestRate: chitType === 'fixed' ? '0.00' : GLOBAL_INTEREST_RATE_STR,
+          ownerCommission: commissionDec.toFixed(2),
+          interestRate: GLOBAL_INTEREST_RATE_STR,
           chitType,
           status,
           notes,
@@ -955,8 +950,8 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
       chitType = body.chitType;
     }
 
-    const effectiveCommission = chitType === 'fixed' ? '0.00' : ownerCommission;
-    const effectiveInterestRate = chitType === 'fixed' ? '0.00' : GLOBAL_INTEREST_RATE_STR;
+    const effectiveCommission = ownerCommission;
+    const effectiveInterestRate = GLOBAL_INTEREST_RATE_STR;
 
     if (!name || name.length < 2) {
       res.status(400).json({ error: 'Chit name is required.' });
@@ -994,16 +989,18 @@ router.put('/chit-groups/:id', async (req: AuthRequest, res) => {
         .where(eq(chitGroups.id, groupId))
         .returning();
 
-      if (chitType !== existingType) {
-        const scheduledRows = await tx
-          .select({ id: auctions.id, monthNumber: auctions.monthNumber })
-          .from(auctions)
-          .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Scheduled')));
-        for (const sRow of scheduledRows) {
-          const isSpecial =
-            chitType === 'fixed'
-              ? false
-              : sRow.monthNumber === 2 || sRow.monthNumber === existing.durationMonths;
+      // Keep isSpecialMonth accurate (Month 2 and Final Month N) on unfinalized scheduled rows
+      const scheduledRows = await tx
+        .select({
+          id: auctions.id,
+          monthNumber: auctions.monthNumber,
+          isSpecialMonth: auctions.isSpecialMonth,
+        })
+        .from(auctions)
+        .where(and(eq(auctions.chitGroupId, groupId), eq(auctions.status, 'Scheduled')));
+      for (const sRow of scheduledRows) {
+        const isSpecial = sRow.monthNumber === 2 || sRow.monthNumber === existing.durationMonths;
+        if (sRow.isSpecialMonth !== isSpecial) {
           await tx
             .update(auctions)
             .set({ isSpecialMonth: isSpecial, updatedAt: new Date() })

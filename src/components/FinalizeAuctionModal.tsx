@@ -169,7 +169,7 @@ export function FinalizeAuctionModal({
           totalSlots: auction.totalSlots,
           durationMonths: auction.durationMonths,
           monthNumber: auction.monthNumber,
-          ownerCommission: '0',
+          ownerCommission: auction.configuredCommission,
           chitType: 'fixed',
         }),
         bidError: null as string | null,
@@ -421,7 +421,7 @@ export function FinalizeAuctionModal({
         </div>
       )}
 
-      {!isFixed && !hasCustomBid && p.isSpecialMonth && (
+      {!hasCustomBid && p.isSpecialMonth && (
         <div className="mb-4">
           <NoticeBanner
             tone="info"
@@ -440,73 +440,62 @@ export function FinalizeAuctionModal({
           <dd className="tabular-money font-medium text-slate-900">{formatINR(auction.chitAmount)}</dd>
         </div>
         <div className="py-2.5 flex justify-between gap-4">
-          <dt className="text-slate-600">
-            {isFixed ? 'Slots · Month' : 'Total Membership Slots (N) · Month (M)'}
-          </dt>
+          <dt className="text-slate-600">Total Membership Slots (N) · Month (M)</dt>
           <dd className="tabular-nums text-slate-900">
             {auction.totalSlots} slots · Month {auction.monthNumber} of {auction.durationMonths}
           </dd>
         </div>
 
-        {isFixed ? (
-          <>
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">Fixed Monthly Installment / Slot</dt>
-              <dd className="tabular-money font-semibold text-blue-700">
-                {formatINR(p.monthlyPayPerSlot)}
-              </dd>
-            </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="font-semibold text-slate-900">Fixed Monthly Payout Amount</dt>
-              <dd className="tabular-money font-semibold text-emerald-700 text-base">
-                {formatINR(p.cashInHand)}
-              </dd>
-            </div>
-          </>
-        ) : (
-          <>
-            {!hasCustomBid && (
-              <div className="py-2.5 flex justify-between gap-4">
-                <dt className="text-slate-600">Interest Amount (1.4% fixed)</dt>
-                <dd className="tabular-money text-slate-900">{formatINR(p.interestAmount)}</dd>
-              </div>
-            )}
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">
-                {hasCustomBid
-                  ? 'Winning Bid / Discount (Custom)'
-                  : `Discount ${p.isSpecialMonth ? '(Special Month)' : `(× ${p.discountMultiplier})`}`}
-              </dt>
-              <dd className="tabular-money text-slate-900">{formatINR(p.discountAmount)}</dd>
-            </div>
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">Dividend Per Slot</dt>
-              <dd className="tabular-money text-slate-900">{formatINR(p.dividendPerSlot ?? '0.00')}</dd>
-            </div>
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">Amount After Discount</dt>
-              <dd className="tabular-money font-medium text-slate-900">
-                {formatINR(p.afterDiscountAmount)}
-              </dd>
-            </div>
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">Monthly Pay Per Slot</dt>
-              <dd className="tabular-money font-semibold text-blue-700">
-                {formatINR(p.monthlyPayPerSlot)}
-              </dd>
-            </div>
-            <div className="py-2.5 flex justify-between gap-4">
-              <dt className="text-slate-600">Owner Commission</dt>
-              <dd className="tabular-money text-slate-900">{formatINR(p.ownerCommission)}</dd>
-            </div>
-            <div className="py-3 flex justify-between gap-4">
-              <dt className="font-semibold text-slate-900">Winner Cash in Hand</dt>
-              <dd className="tabular-money font-semibold text-emerald-700 text-base">
-                {formatINR(p.cashInHand)}
-              </dd>
-            </div>
-          </>
+        {!hasCustomBid && (
+          <div className="py-2.5 flex justify-between gap-4">
+            <dt className="text-slate-600">Interest Amount (1.4% fixed)</dt>
+            <dd className="tabular-money text-slate-900">{formatINR(p.interestAmount)}</dd>
+          </div>
         )}
+        <div className="py-2.5 flex justify-between gap-4">
+          <dt className="text-slate-600">
+            {hasCustomBid
+              ? 'Winning Bid / Discount (Custom)'
+              : `Discount ${p.isSpecialMonth ? '(Special Month)' : `(× ${p.discountMultiplier})`}`}
+          </dt>
+          <dd className="tabular-money text-slate-900">{formatINR(p.discountAmount)}</dd>
+        </div>
+        {!isFixed && (
+          <div className="py-2.5 flex justify-between gap-4">
+            <dt className="text-slate-600">Dividend Per Slot</dt>
+            <dd className="tabular-money text-slate-900">{formatINR(p.dividendPerSlot ?? '0.00')}</dd>
+          </div>
+        )}
+        <div className="py-2.5 flex justify-between gap-4">
+          <dt className="text-slate-600">Amount After Discount</dt>
+          <dd className="tabular-money font-medium text-slate-900">
+            {formatINR(p.afterDiscountAmount)}
+          </dd>
+        </div>
+        <div className="py-2.5 flex justify-between gap-4">
+          <dt className="text-slate-600">Monthly Pay Per Slot</dt>
+          <dd className="tabular-money font-semibold text-blue-700">
+            {formatINR(p.monthlyPayPerSlot)}
+          </dd>
+        </div>
+        <div className="py-2.5 flex justify-between gap-4">
+          <dt className="text-slate-600">Joint Slot Share (50/50)</dt>
+          <dd className="tabular-money text-slate-700">
+            {formatINR(calculateMemberShare(p.monthlyPayPerSlot, true))} each
+          </dd>
+        </div>
+        <div className="py-2.5 flex justify-between gap-4">
+          <dt className="text-slate-600">Owner Commission</dt>
+          <dd className="tabular-money text-slate-900">{formatINR(p.ownerCommission)}</dd>
+        </div>
+        <div className="py-3 flex justify-between gap-4">
+          <dt className="font-semibold text-slate-900">
+            {isFixed ? 'Recipient Cash in Hand' : 'Winner Cash in Hand'}
+          </dt>
+          <dd className="tabular-money font-semibold text-emerald-700 text-base">
+            {formatINR(p.cashInHand)}
+          </dd>
+        </div>
 
         {selectedWinner?.isJoint && (
           <div className="py-2.5 flex justify-between gap-4 bg-blue-50/60 -mx-4 px-4">

@@ -727,27 +727,16 @@ export function ChitGroupDetailPage() {
                 <dt className="text-slate-500">Current Status</dt>
                 <dd className={getStatusTextClass(g.status)}>{g.status}</dd>
               </div>
-              {g.chitType === 'fixed' ? (
-                <div className="py-3 flex justify-between gap-4">
-                  <dt className="text-slate-500">Fixed Monthly Installment / Slot</dt>
-                  <dd className="tabular-money font-semibold text-blue-700">
-                    {currentSlotMonthlyPay ? formatINR(currentSlotMonthlyPay) : '—'}
-                  </dd>
-                </div>
-              ) : (
-                <>
-                  <div className="py-3 flex justify-between gap-4">
-                    <dt className="text-slate-500">Interest Rate</dt>
-                    <dd className="tabular-nums text-slate-900">1.4% (Globally fixed)</dd>
-                  </div>
-                  <div className="py-3 flex justify-between gap-4">
-                    <dt className="text-slate-500">Owner Commission</dt>
-                    <dd className="tabular-money text-slate-900">
-                      {formatINR(g.ownerCommission)} per normal month
-                    </dd>
-                  </div>
-                </>
-              )}
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-slate-500">Interest Rate</dt>
+                <dd className="tabular-nums text-slate-900">1.4% (Globally fixed)</dd>
+              </div>
+              <div className="py-3 flex justify-between gap-4">
+                <dt className="text-slate-500">Owner Commission</dt>
+                <dd className="tabular-money text-slate-900">
+                  {formatINR(g.ownerCommission)} per normal month
+                </dd>
+              </div>
               {g.notes && (
                 <div className="py-3">
                   <dt className="text-slate-500 mb-1">Notes</dt>
@@ -796,11 +785,17 @@ export function ChitGroupDetailPage() {
             <div className="pt-4 border-t border-slate-100 text-xs text-slate-600 space-y-1.5 leading-relaxed">
               {g.chitType === 'fixed' ? (
                 <>
-                  <p className="font-medium text-slate-800">Fixed Payment Schedule</p>
+                  <p className="font-medium text-slate-800">Fixed Schedule Formula (1.4% Monthly)</p>
                   <p>
-                    No monthly auction bidding. Each slot pays a fixed monthly installment of Chit
-                    Amount ÷ {g.durationMonths} months (split 50/50 for joint slots), and each
-                    month records which slot received the full {formatINR(g.chitAmount)} payout.
+                    No monthly auction bidding. Normal months calculate Interest = 1.4% of Chit
+                    Amount, Discount = Interest × (Total Slots − Month # + 1), Monthly Pay = After
+                    Discount ÷ {g.totalSlots} (split 50/50 for joint slots), and Owner Commission
+                    of {formatINR(g.ownerCommission)}.
+                  </p>
+                  <p>
+                    Month 2 and Month {g.durationMonths}
+                    {g.durationMonths === 2 ? ' (same final month, applied once)' : ''} are Special
+                    months with ₹0 discount and ₹0 owner commission.
                   </p>
                 </>
               ) : (
@@ -1036,12 +1031,12 @@ export function ChitGroupDetailPage() {
           <div className="px-6 py-4 border-b border-slate-200">
             <h3 className="text-sm font-semibold text-slate-900">
               {g.chitType === 'fixed'
-                ? 'Monthly Payout & Fixed Installment Schedule'
+                ? 'Monthly Payout & Calculation Schedule'
                 : 'Monthly Auction Schedule & Results'}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {g.chitType === 'fixed'
-                ? `Fixed installment of ${currentSlotMonthlyPay ? formatINR(currentSlotMonthlyPay) : '—'} per slot each month (no bidding). Record which slot received each month’s payout.`
+                ? `Fixed 1.4% monthly formula using Month # (1–${g.durationMonths}), ${g.totalSlots} total slots, and ${formatINR(g.ownerCommission)} commission (₹0 discount & commission on Month 2${g.durationMonths > 2 ? ` & Month ${g.durationMonths}` : ''}). Finalized rows show locked snapshots.`
                 : `Calculations use the auction month number (M) and ${g.totalSlots} total slots (N), or an uploaded WhatsApp auction bid. Finalized rows show locked snapshots.`}
             </p>
           </div>
@@ -1049,51 +1044,47 @@ export function ChitGroupDetailPage() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
-                  <th className="py-3 px-6">Month</th>
-                  <th className="py-3 px-4">
+                  <th className="py-3 px-6 whitespace-nowrap">Month #</th>
+                  <th className="py-3 px-3 whitespace-nowrap">
                     {g.chitType === 'fixed' ? 'Payout Date' : 'Auction Date'}
                   </th>
-                  {g.chitType === 'fixed' && <th className="py-3 px-4">Due Date</th>}
-                  <th className="py-3 px-4">
+                  <th className="py-3 px-3 whitespace-nowrap">
                     {g.chitType === 'fixed' ? 'Payout Recipient' : 'Winner'}
                   </th>
-                  {g.chitType !== 'fixed' && (
-                    <>
-                      <th className="py-3 px-4 text-right">Discount / Bid</th>
-                      <th className="py-3 px-4 text-right">After Discount</th>
-                    </>
-                  )}
-                  <th className="py-3 px-4 text-right">
-                    {g.chitType === 'fixed' ? 'Fixed Monthly Pay' : 'Monthly Pay'}
+                  <th className="py-3 px-3 text-right whitespace-nowrap">
+                    {g.chitType === 'fixed' ? 'Discount' : 'Discount / Bid'}
                   </th>
-                  {g.chitType !== 'fixed' && (
-                    <th className="py-3 px-4 text-right">Commission</th>
-                  )}
-                  <th className="py-3 px-4 text-right">
-                    {g.chitType === 'fixed' ? 'Fixed Payout Amount' : 'Cash in Hand'}
-                  </th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-6 text-right">Action</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">After Discount</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Monthly Pay / Slot</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Joint 50/50</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Commission</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Cash in Hand</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Status</th>
+                  <th className="py-3 px-6 text-right whitespace-nowrap">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {auctionList.map((a) => (
-                  <tr key={a.id} className="hover:bg-slate-50/70">
+                  <tr
+                    key={a.id}
+                    className={
+                      a.isSpecialMonth
+                        ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                        : 'hover:bg-slate-50/70'
+                    }
+                  >
                     <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap tabular-nums">
                       Month {a.monthNumber}
-                      {g.chitType !== 'fixed' && a.isSpecialMonth && (
-                        <span className="text-xs text-gold-600 ml-1.5 font-normal">· Special</span>
+                      {a.isSpecialMonth && (
+                        <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
+                          Special
+                        </span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                    <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
                       {formatDate(a.actualAuctionDate || a.scheduledDate)}
                     </td>
-                    {g.chitType === 'fixed' && (
-                      <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
-                        {formatDate(a.dueDate)}
-                      </td>
-                    )}
-                    <td className="py-3 px-4 text-slate-800 whitespace-nowrap">
+                    <td className="py-3 px-3 text-slate-800 whitespace-nowrap">
                       {a.status === 'Finalized' ? (
                         <span>
                           {formatMembershipLabel(a.winningMembershipNumber ?? 0)} ·{' '}
@@ -1103,33 +1094,30 @@ export function ChitGroupDetailPage() {
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    {g.chitType !== 'fixed' && (
-                      <>
-                        <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                          <div>
-                            <span>{formatINR(a.preview.discountAmount)}</span>
-                            {a.winningBidAmount !== null && (
-                              <span className="block text-[10px] text-blue-700">Custom bid</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                          {formatINR(a.preview.afterDiscountAmount)}
-                        </td>
-                      </>
-                    )}
-                    <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
+                    <td className="py-3 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
+                      <div>
+                        <span>{formatINR(a.preview.discountAmount)}</span>
+                        {g.chitType !== 'fixed' && a.winningBidAmount !== null && (
+                          <span className="block text-[10px] text-blue-700">Custom bid</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
+                      {formatINR(a.preview.afterDiscountAmount)}
+                    </td>
+                    <td className="py-3 px-3 text-right tabular-money font-medium text-blue-700 whitespace-nowrap">
                       {formatINR(a.preview.monthlyPayPerSlot)}
                     </td>
-                    {g.chitType !== 'fixed' && (
-                      <td className="py-3 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                        {formatINR(a.preview.ownerCommission)}
-                      </td>
-                    )}
-                    <td className="py-3 px-4 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
+                    <td className="py-3 px-3 text-right tabular-money text-slate-600 whitespace-nowrap">
+                      {formatINR(calculateMemberShare(a.preview.monthlyPayPerSlot, true))}
+                    </td>
+                    <td className="py-3 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
+                      {formatINR(a.preview.ownerCommission)}
+                    </td>
+                    <td className="py-3 px-3 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
                       {formatINR(a.preview.cashInHand)}
                     </td>
-                    <td className={`py-3 px-4 text-xs whitespace-nowrap ${getStatusTextClass(a.status)}`}>
+                    <td className={`py-3 px-3 text-xs whitespace-nowrap ${getStatusTextClass(a.status)}`}>
                       {a.status}
                     </td>
                     <td className="py-3 px-6 text-right whitespace-nowrap">

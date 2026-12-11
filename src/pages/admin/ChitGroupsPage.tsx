@@ -7,7 +7,7 @@ import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStat
 import { useAuth } from '../../contexts/AuthContext';
 import { apiDelete, apiGet, apiPost, apiPut } from '../../services/api';
 import type { ChitGroupItem, ChitStatus, ChitType } from '../../types';
-import { calculateAuction, calculateMemberShare } from '../../utils/chitCalculations';
+import { generateCalculationSchedule } from '../../utils/chitCalculations';
 import { formatDate, formatINR, getStatusTextClass, todayISO } from '../../utils/formatters';
 
 const STATUSES: ChitStatus[] = ['Upcoming', 'Registration Open', 'Active', 'Completed', 'Closed'];
@@ -103,26 +103,33 @@ export function ChitGroupsPage() {
     setModalOpen(true);
   };
 
-  const month1Preview = useMemo(() => {
+  const schedulePreview = useMemo(() => {
     try {
       const amt = Number(form.chitAmount);
       const dur = Number(form.durationMonths);
       const slots = Number(form.totalSlots);
-      const comm = form.chitType === 'fixed' ? 0 : Number(form.ownerCommission || 0);
-      if (amt > 0 && Number.isInteger(dur) && dur >= 1 && Number.isInteger(slots) && slots >= 1 && comm >= 0) {
-        return calculateAuction({
+      const comm = Number(form.ownerCommission === '' ? 0 : form.ownerCommission);
+      if (
+        amt > 0 &&
+        Number.isInteger(dur) &&
+        dur >= 1 &&
+        dur <= 120 &&
+        Number.isInteger(slots) &&
+        slots >= 1 &&
+        comm >= 0
+      ) {
+        return generateCalculationSchedule({
           chitAmount: form.chitAmount,
           totalSlots: slots,
           durationMonths: dur,
-          monthNumber: 1,
-          ownerCommission: form.chitType === 'fixed' ? '0' : form.ownerCommission || '0',
+          ownerCommission: form.ownerCommission === '' ? '0' : form.ownerCommission,
           chitType: form.chitType,
         });
       }
     } catch {
       // Ignore incomplete form input
     }
-    return null;
+    return [];
   }, [form.chitAmount, form.durationMonths, form.totalSlots, form.ownerCommission, form.chitType]);
 
   const handleSave = async (e: FormEvent) => {
@@ -139,7 +146,7 @@ export function ChitGroupsPage() {
         startDate: form.startDate,
         auctionDay: Number(form.auctionDay),
         monthlyDueDay: Number(form.monthlyDueDay),
-        ownerCommission: form.chitType === 'fixed' ? '0' : form.ownerCommission,
+        ownerCommission: form.ownerCommission === '' ? '0' : form.ownerCommission,
         status: form.status,
         notes: form.notes.trim(),
       };
@@ -331,7 +338,7 @@ export function ChitGroupsPage() {
                       )}
                     </td>
                     <td className="py-3.5 px-4 text-right tabular-money text-slate-700 whitespace-nowrap">
-                      {g.chitType === 'fixed' ? '—' : formatINR(g.ownerCommission)}
+                      {formatINR(g.ownerCommission)}
                     </td>
                     <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
                       {formatDate(g.startDate)}
@@ -400,7 +407,7 @@ export function ChitGroupsPage() {
         onClose={() => setModalOpen(false)}
         title={editing ? `Edit ${editing.name}` : 'Create New Chit Group'}
         subtitle="Use a unique chit name. Historical finalized auction snapshots are never altered by edits."
-        maxWidth="xl"
+        maxWidth="4xl"
       >
         <form onSubmit={handleSave} className="space-y-4">
           {formError && (
@@ -432,7 +439,7 @@ export function ChitGroupsPage() {
                   {
                     value: 'fixed',
                     title: 'Fixed Payment Chit',
-                    desc: 'No bidding. Equal monthly installment (Chit Amount ÷ Duration).',
+                    desc: 'No bidding. 1.4% fixed monthly formula with zero-discount Months 2 & final.',
                   },
                 ] as const
               ).map((option) => {
@@ -552,79 +559,49 @@ export function ChitGroupsPage() {
             </div>
           </div>
 
-          {form.chitType === 'fixed' ? (
-            <div className="grid sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-                <select
-                  value={form.status}
-                  onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Bidding / Commission
-                </label>
-                <input
-                  type="text"
-                  value="None (Fixed monthly installment)"
-                  readOnly
-                  disabled
-                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600"
-                />
-              </div>
+          <div className="grid sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Owner Commission (₹)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={form.ownerCommission}
+                onChange={(e) => setForm({ ...form, ownerCommission: e.target.value })}
+                required
+                placeholder="2000"
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg tabular-money"
+              />
             </div>
-          ) : (
-            <div className="grid sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Owner Commission (₹)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={form.ownerCommission}
-                  onChange={(e) => setForm({ ...form, ownerCommission: e.target.value })}
-                  required
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg tabular-money"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Interest Rate (Fixed)
-                </label>
-                <input
-                  type="text"
-                  value="1.4%"
-                  readOnly
-                  disabled
-                  className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600 tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
-                <select
-                  value={form.status}
-                  onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Interest Rate (Fixed)
+              </label>
+              <input
+                type="text"
+                value="1.4%"
+                readOnly
+                disabled
+                className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600 tabular-nums"
+              />
             </div>
-          )}
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+              <select
+                value={form.status}
+                onChange={(e) => setForm({ ...form, status: e.target.value as ChitStatus })}
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                {STATUSES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Notes (Optional)</label>
@@ -636,72 +613,83 @@ export function ChitGroupsPage() {
             />
           </div>
 
-          {month1Preview && (
-            <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
-              {form.chitType === 'fixed' ? (
-                <>
-                  <p className="text-xs font-semibold text-slate-700 mb-2">
-                    Fixed Payment Schedule Preview ({form.durationMonths} months · {form.totalSlots} slots)
+          {schedulePreview.length > 0 && (
+            <div className="rounded-lg bg-slate-50 border border-slate-200 overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-slate-800">
+                    {form.chitType === 'fixed'
+                      ? 'Month-by-Month Fixed Schedule Breakdown'
+                      : 'Month-by-Month Default Calculation Breakdown'}
                   </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                    <div>
-                      <span className="text-slate-500 block">Fixed Installment / Slot</span>
-                      <span className="tabular-money font-semibold text-blue-700 text-sm">
-                        {formatINR(month1Preview.monthlyPayPerSlot)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Joint Slot Share (50/50)</span>
-                      <span className="tabular-money font-medium text-slate-900 text-sm">
-                        {formatINR(calculateMemberShare(month1Preview.monthlyPayPerSlot, true))} each
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Fixed Monthly Payout</span>
-                      <span className="tabular-money font-semibold text-emerald-700 text-sm">
-                        {formatINR(month1Preview.cashInHand)}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-2">
-                    No monthly auction bidding. Each month records which slot received the fixed payout.
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    1.4% monthly interest ({formatINR(schedulePreview[0].interestAmount)}) ·{' '}
+                    {form.totalSlots} slots · Commission{' '}
+                    {formatINR(form.ownerCommission === '' ? 0 : form.ownerCommission)} · Special
+                    months (₹0 discount &amp; commission):{' '}
+                    {Number(form.durationMonths) === 1
+                      ? 'Month 1'
+                      : Number(form.durationMonths) === 2
+                        ? 'Month 2'
+                        : `Months 2 & ${form.durationMonths}`}
                   </p>
-                </>
-              ) : (
-                <>
-                  <p className="text-xs font-semibold text-slate-700 mb-2">
-                    Month 1 Default Calculation Preview (1.4% fixed · {form.totalSlots} slots)
-                  </p>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                    <div>
-                      <span className="text-slate-500 block">Interest</span>
-                      <span className="tabular-money font-medium text-slate-900">
-                        {formatINR(month1Preview.interestAmount)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Discount</span>
-                      <span className="tabular-money font-medium text-slate-900">
-                        {formatINR(month1Preview.discountAmount)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Monthly Pay / Slot</span>
-                      <span className="tabular-money font-semibold text-blue-700">
-                        {formatINR(month1Preview.monthlyPayPerSlot)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Cash in Hand</span>
-                      <span className="tabular-money font-semibold text-emerald-700">
-                        {formatINR(month1Preview.cashInHand)}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-500 mt-2">
-                    You can also upload WhatsApp auction proof when finalizing each month to auto-fill custom bids and dividend.
-                  </p>
-                </>
+                </div>
+              </div>
+              <div className="max-h-64 overflow-auto bg-white">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[11px] font-medium text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3 text-left whitespace-nowrap">Month #</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">Discount</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">After Discount</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">Monthly Pay / Slot</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">Joint 50/50 Share</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">Commission</th>
+                      <th className="py-2 px-3 text-right whitespace-nowrap">Cash in Hand</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {schedulePreview.map((row) => (
+                      <tr
+                        key={row.monthNumber}
+                        className={row.isSpecialMonth ? 'bg-amber-50/60' : undefined}
+                      >
+                        <td className="py-2 px-3 font-medium text-slate-900 tabular-nums whitespace-nowrap">
+                          Month {row.monthNumber}
+                          {row.isSpecialMonth && (
+                            <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
+                              Special
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money text-slate-600 whitespace-nowrap">
+                          {formatINR(row.discountAmount)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
+                          {formatINR(row.afterDiscountAmount)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money font-semibold text-blue-700 whitespace-nowrap">
+                          {formatINR(row.monthlyPayPerSlot)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
+                          {formatINR(row.jointMonthlyShare)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money text-slate-600 whitespace-nowrap">
+                          {formatINR(row.ownerCommission)}
+                        </td>
+                        <td className="py-2 px-3 text-right tabular-money font-semibold text-emerald-700 whitespace-nowrap">
+                          {formatINR(row.cashInHand)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {form.chitType === 'auction' && (
+                <p className="px-4 py-2 text-[11px] text-slate-500 border-t border-slate-200">
+                  For Auction-Based chits, you can also enter a custom winning bid or upload WhatsApp
+                  auction proof when finalizing each month.
+                </p>
               )}
             </div>
           )}

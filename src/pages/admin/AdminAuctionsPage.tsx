@@ -136,7 +136,7 @@ export function AdminAuctionsPage() {
 
       <p className="text-sm text-slate-600">
         {isFixedOnlyView
-          ? 'Monthly Payout & Fixed Installment Schedule. No bidding is used for this group—each month records which slot received the fixed payout.'
+          ? 'Monthly Payout Schedule calculated with the fixed 1.4% monthly formula (₹0 discount & commission on Month 2 and the final month). Record which slot received each month’s payout.'
           : 'View monthly auction and fixed payout schedules. For auction-based groups, upload a WhatsApp screenshot, PDF, or text file to auto-fill bids and winning member.'}
       </p>
 
@@ -175,7 +175,7 @@ export function AdminAuctionsPage() {
         </div>
 
         {loading ? (
-          <TableSkeleton rows={6} cols={isFixedOnlyView ? 7 : 9} />
+          <TableSkeleton rows={6} cols={9} />
         ) : auctions.length === 0 ? (
           <EmptyState
             title="No monthly entries found"
@@ -200,18 +200,12 @@ export function AdminAuctionsPage() {
                   <th className="py-3 px-4">Month</th>
                   <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Date' : 'Date'}</th>
                   <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Recipient' : 'Winner / Recipient'}</th>
-                  {!isFixedOnlyView && (
-                    <>
-                      <th className="py-3 px-4 text-right">Interest</th>
-                      <th className="py-3 px-4 text-right">Discount / Bid</th>
-                    </>
-                  )}
+                  <th className="py-3 px-4 text-right">Interest</th>
                   <th className="py-3 px-4 text-right">
-                    {isFixedOnlyView ? 'Fixed Installment' : 'Monthly Pay'}
+                    {isFixedOnlyView ? 'Discount' : 'Discount / Bid'}
                   </th>
-                  <th className="py-3 px-4 text-right">
-                    {isFixedOnlyView ? 'Fixed Payout' : 'Cash in Hand'}
-                  </th>
+                  <th className="py-3 px-4 text-right">Monthly Pay</th>
+                  <th className="py-3 px-4 text-right">Cash in Hand</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-6 text-right">Action</th>
                 </tr>
@@ -220,7 +214,14 @@ export function AdminAuctionsPage() {
                 {auctions.map((a) => {
                   const rowFixed = a.chitType === 'fixed';
                   return (
-                    <tr key={a.id} className="hover:bg-slate-50/70">
+                    <tr
+                      key={a.id}
+                      className={
+                        a.isSpecialMonth
+                          ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                          : 'hover:bg-slate-50/70'
+                      }
+                    >
                       <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
                         <div className="flex items-center gap-2">
                           <Link
@@ -238,8 +239,10 @@ export function AdminAuctionsPage() {
                       </td>
                       <td className="py-3 px-4 text-slate-800 tabular-nums whitespace-nowrap">
                         Month {a.monthNumber}/{a.durationMonths}
-                        {!rowFixed && a.isSpecialMonth && (
-                          <span className="text-xs text-gold-600 ml-1.5">· Special</span>
+                        {a.isSpecialMonth && (
+                          <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
+                            Special
+                          </span>
                         )}
                       </td>
                       <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
@@ -250,25 +253,17 @@ export function AdminAuctionsPage() {
                           ? `${formatMembershipLabel(a.winningMembershipNumber ?? 0)} · ${a.winningCustomersSnapshot ?? ''}`
                           : '—'}
                       </td>
-                      {!isFixedOnlyView && (
-                        <>
-                          <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                            {rowFixed ? '—' : formatINR(a.preview.interestAmount)}
-                          </td>
-                          <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
-                            {rowFixed ? (
-                              '—'
-                            ) : (
-                              <div>
-                                <span>{formatINR(a.preview.discountAmount)}</span>
-                                {a.winningBidAmount !== null && (
-                                  <span className="block text-[10px] text-blue-700">Bid</span>
-                                )}
-                              </div>
-                            )}
-                          </td>
-                        </>
-                      )}
+                      <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
+                        {formatINR(a.preview.interestAmount)}
+                      </td>
+                      <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
+                        <div>
+                          <span>{formatINR(a.preview.discountAmount)}</span>
+                          {!rowFixed && a.winningBidAmount !== null && (
+                            <span className="block text-[10px] text-blue-700">Bid</span>
+                          )}
+                        </div>
+                      </td>
                       <td className="py-3 px-4 text-right tabular-money font-medium text-slate-900 whitespace-nowrap">
                         {formatINR(a.preview.monthlyPayPerSlot)}
                       </td>

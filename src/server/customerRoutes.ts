@@ -286,7 +286,7 @@ router.get('/dashboard', async (req: AuthRequest, res) => {
           monthNumber: a.monthNumber,
           scheduledDate: a.scheduledDate,
           dueDate: a.dueDate,
-          isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
+          isSpecialMonth: preview.isSpecialMonth,
           monthlyPayPerSlot: preview.monthlyPayPerSlot,
           myMonthlyShare: calculateMemberShare(preview.monthlyPayPerSlot, isJoint),
           cashInHand: preview.cashInHand,
@@ -450,7 +450,12 @@ router.get('/auctions', async (req: AuthRequest, res) => {
         scheduledDate: a.scheduledDate,
         actualAuctionDate: a.actualAuctionDate,
         status: a.status,
-        isSpecialMonth: chitType === 'fixed' ? false : a.isSpecialMonth,
+        isSpecialMonth:
+          a.status === 'Finalized'
+            ? a.isSpecialMonth
+            : 'isSpecialMonth' in preview
+              ? preview.isSpecialMonth
+              : a.monthNumber === 2 || a.monthNumber === g.durationMonths,
         winningMembershipNumber: winNum,
         isMyWin,
         resultLabel:

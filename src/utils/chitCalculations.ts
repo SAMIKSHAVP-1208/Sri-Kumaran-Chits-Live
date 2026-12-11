@@ -101,32 +101,9 @@ export function calculateAuction(input: AuctionCalculationInput): AuctionCalcula
 
   const chitType: ChitTypeMode = input.chitType === 'fixed' ? 'fixed' : 'auction';
   const slotsDec = new Decimal(N);
-  const durationDec = new Decimal(duration);
-
-  if (chitType === 'fixed') {
-    const monthlyPayPerSlot = C.div(durationDec);
-    return {
-      monthNumber: M,
-      durationMonths: duration,
-      totalSlots: N,
-      chitType: 'fixed',
-      isSpecialMonth: false,
-      specialMonthReason: null,
-      interestRate: '0.00',
-      chitAmount: toFixedMoney(C),
-      interestAmount: '0.00',
-      discountMultiplier: 0,
-      discountAmount: '0.00',
-      dividendPerSlot: '0.00',
-      afterDiscountAmount: toFixedMoney(C),
-      monthlyPayPerSlot: toFixedMoney(monthlyPayPerSlot),
-      ownerCommission: '0.00',
-      cashInHand: toFixedMoney(C),
-      winningBidAmount: null,
-    };
-  }
 
   const hasCustomBid =
+    chitType === 'auction' &&
     input.customBidAmount !== undefined &&
     input.customBidAmount !== null &&
     String(input.customBidAmount).trim() !== '';
@@ -182,7 +159,7 @@ export function calculateAuction(input: AuctionCalculationInput): AuctionCalcula
       monthNumber: M,
       durationMonths: duration,
       totalSlots: N,
-      chitType: 'auction',
+      chitType,
       isSpecialMonth: true,
       specialMonthReason: getSpecialMonthReason(M, duration),
       interestRate: GLOBAL_INTEREST_RATE.toFixed(2),
@@ -212,7 +189,7 @@ export function calculateAuction(input: AuctionCalculationInput): AuctionCalcula
     monthNumber: M,
     durationMonths: duration,
     totalSlots: N,
-    chitType: 'auction',
+    chitType,
     isSpecialMonth: false,
     specialMonthReason: null,
     interestRate: GLOBAL_INTEREST_RATE.toFixed(2),
@@ -227,6 +204,35 @@ export function calculateAuction(input: AuctionCalculationInput): AuctionCalcula
     cashInHand: toFixedMoney(cashInHand),
     winningBidAmount: null,
   };
+}
+
+/**
+ * Generates the full month-by-month decimal-safe calculation breakdown for Months 1..durationMonths.
+ */
+export function generateCalculationSchedule(input: {
+  chitAmount: string | number | Decimal;
+  totalSlots: number;
+  durationMonths: number;
+  ownerCommission?: string | number | Decimal;
+  chitType?: ChitTypeMode;
+}): Array<AuctionCalculationResult & { jointMonthlyShare: string; jointCashInHand: string }> {
+  const rows: Array<AuctionCalculationResult & { jointMonthlyShare: string; jointCashInHand: string }> = [];
+  for (let m = 1; m <= input.durationMonths; m++) {
+    const calc = calculateAuction({
+      chitAmount: input.chitAmount,
+      totalSlots: input.totalSlots,
+      durationMonths: input.durationMonths,
+      monthNumber: m,
+      ownerCommission: input.ownerCommission,
+      chitType: input.chitType,
+    });
+    rows.push({
+      ...calc,
+      jointMonthlyShare: calculateMemberShare(calc.monthlyPayPerSlot, true),
+      jointCashInHand: calculateMemberShare(calc.cashInHand, true),
+    });
+  }
+  return rows;
 }
 
 export type PaymentStatus = 'Paid' | 'Partially Paid' | 'Not Paid' | 'Overdue';
@@ -354,8 +360,9 @@ export function generateMonthlySchedule(
   durationMonths: number,
   auctionDay: number,
   monthlyDueDay: number,
-  chitType: ChitTypeMode = 'auction',
+  _chitType: ChitTypeMode = 'auction',
 ): Array<{ monthNumber: number; scheduledDate: string; dueDate: string; isSpecialMonth: boolean }> {
+  void _chitType;
   const [yearStr, monthStr] = startDate.split('-');
   const startYear = Number(yearStr);
   const startMonthIndex = Number(monthStr) - 1;
@@ -385,7 +392,7 @@ export function generateMonthlySchedule(
       monthNumber,
       scheduledDate: `${y}-${pad(mIdx + 1)}-${pad(aDay)}`,
       dueDate: `${y}-${pad(mIdx + 1)}-${pad(dDay)}`,
-      isSpecialMonth: chitType === 'fixed' ? false : isSpecialAuctionMonth(monthNumber, durationMonths),
+      isSpecialMonth: isSpecialAuctionMonth(monthNumber, durationMonths),
     });
   }
 
