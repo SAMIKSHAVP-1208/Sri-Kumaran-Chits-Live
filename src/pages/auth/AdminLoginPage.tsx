@@ -1,12 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, ShieldCheck } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
+import { FullPageLoader } from '../../components/FullPageLoader';
 import { NoticeBanner } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
+import type { UserProfile } from '../../types';
 
 export function AdminLoginPage() {
-  const { profile, settings, loading, authError, clearAuthError, signInWithPortal } = useAuth();
+  const {
+    profile,
+    settings,
+    loading,
+    authError,
+    clearAuthError,
+    signInWithPortal,
+    signInWithEmailPortal,
+  } = useAuth();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [roleMessage, setRoleMessage] = useState<string | null>(null);
   const navigate = useNavigate();
@@ -19,26 +32,59 @@ export function AdminLoginPage() {
     }
   }, [loading, profile, navigate]);
 
-  const handleSignIn = async () => {
+  if (loading) {
+    return <FullPageLoader />;
+  }
+
+  const handleOutcomeProfile = (synced: UserProfile | null, needsSignUp?: boolean) => {
+    if (needsSignUp) {
+      setRoleMessage(
+        'This email is not registered as an administrator. If you are a customer, please use the Sign Up tab to request portal access.',
+      );
+      return;
+    }
+    if (!synced) return;
+    if ((synced.role === 'owner' || synced.role === 'admin') && synced.status === 'active') {
+      navigate('/admin', { replace: true });
+    } else if (synced.status === 'pending') {
+      setRoleMessage(
+        'This email is not authorized as an administrator. If you are a member, your account is awaiting approval in the Customer Portal.',
+      );
+    } else if (synced.status === 'suspended') {
+      setRoleMessage('This account has been suspended. Contact the business owner.');
+    } else {
+      setRoleMessage(
+        'This account belongs to a customer profile. Use the Customer Portal login to view your chits.',
+      );
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
     setSubmitting(true);
     setRoleMessage(null);
     clearAuthError();
     try {
-      const synced = await signInWithPortal('admin');
-      if (!synced) return;
-      if ((synced.role === 'owner' || synced.role === 'admin') && synced.status === 'active') {
-        navigate('/admin', { replace: true });
-      } else if (synced.status === 'pending') {
-        setRoleMessage(
-          'This email is not authorized as an administrator. If you are a member, your account is awaiting approval in the Customer Portal.',
-        );
-      } else if (synced.status === 'suspended') {
-        setRoleMessage('This account has been suspended. Contact the business owner.');
-      } else {
-        setRoleMessage(
-          'This account belongs to a customer profile. Use the Customer Portal login to view your chits.',
-        );
-      }
+      const outcome = await signInWithPortal('admin', { intent: 'login' });
+      if (!outcome) return;
+      handleOutcomeProfile(outcome.profile, outcome.needsSignUp);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password) {
+      setRoleMessage('Enter your administrator email and password.');
+      return;
+    }
+    setSubmitting(true);
+    setRoleMessage(null);
+    clearAuthError();
+    try {
+      const outcome = await signInWithEmailPortal('admin', email, password);
+      if (!outcome) return;
+      handleOutcomeProfile(outcome.profile, outcome.needsSignUp);
     } finally {
       setSubmitting(false);
     }
@@ -68,9 +114,7 @@ export function AdminLoginPage() {
 
         <div className="pt-10 mt-10 border-t border-white/10 text-xs text-slate-400">
           {settings.contactNumber || settings.email ? (
-            <p>
-              {[settings.contactNumber, settings.email].filter(Boolean).join(' · ')}
-            </p>
+            <p>{[settings.contactNumber, settings.email].filter(Boolean).join(' · ')}</p>
           ) : (
             <p>Authorized personnel only</p>
           )}
@@ -85,11 +129,11 @@ export function AdminLoginPage() {
             <span>Admin Portal</span>
           </div>
           <h2 className="text-2xl font-semibold text-slate-900 tracking-tight">
-            Sign in to Admin Dashboard
+            Admin & Owner Log In
           </h2>
           <p className="text-sm text-slate-500 mt-2 leading-relaxed">
-            Use your authorized owner or administrator Google account. The first account to sign in
-            initializes Owner access.
+            Already registered as an Owner or Admin? Log in with Google or your email and password.
+            The first account to sign in initializes Owner access.
           </p>
 
           <div className="mt-6 space-y-4">
@@ -106,22 +150,74 @@ export function AdminLoginPage() {
 
             <button
               type="button"
-              onClick={handleSignIn}
-              disabled={submitting || loading}
+              onClick={handleGoogleSignIn}
+              disabled={submitting}
               className="w-full inline-flex items-center justify-center gap-2.5 px-5 py-3 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-60 cursor-pointer"
             >
               <span>{submitting ? 'Signing in...' : 'Continue with Google'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-grow border-t border-slate-200" />
+              <span className="shrink mx-3 text-xs text-slate-400">or log in with email</span>
+              <div className="flex-grow border-t border-slate-200" />
+            </div>
+
+            <form onSubmit={handleEmailSignIn} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="owner@example.com"
+                  autoComplete="email"
+                  required
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    required
+                    className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full px-5 py-2.5 text-sm font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                {submitting ? 'Logging in...' : 'Log In with Email'}
+              </button>
+            </form>
           </div>
 
-          <div className="mt-8 pt-6 border-t border-slate-200 flex items-center justify-between text-sm">
-            <span className="text-slate-500">Chit subscriber?</span>
+          <div className="mt-8 pt-6 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span className="text-slate-500">Chit subscriber or new member?</span>
             <Link
-              to="/customer/login"
+              to="/login"
               className="font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-4 whitespace-nowrap"
             >
-              Go to Customer Portal
+              Customer Log In / Sign Up
             </Link>
           </div>
         </div>

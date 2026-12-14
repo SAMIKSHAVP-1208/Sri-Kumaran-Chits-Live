@@ -81,7 +81,43 @@ async function startServer() {
     }
   });
 
-  // Auth profile sync (creates profile atomically on first sign-in)
+  // Check whether an email already has an authentication account (used to guide unregistered email logins to Sign Up)
+  app.post('/api/auth/check-email', async (req, res) => {
+    try {
+      const email = String((req.body as { email?: unknown })?.email ?? '')
+        .trim()
+        .toLowerCase();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+
+      try {
+        const userRecord = await adminAuth.getUserByEmail(email);
+        const providerIds = userRecord.providerData.map((p) => p.providerId);
+        res.json({
+          exists: true,
+          hasPasswordProvider: providerIds.includes('password'),
+          hasGoogleProvider: providerIds.includes('google.com'),
+        });
+      } catch (err: unknown) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'auth/user-not-found') {
+          res.json({
+            exists: false,
+            hasPasswordProvider: false,
+            hasGoogleProvider: false,
+          });
+          return;
+        }
+        throw err;
+      }
+    } catch (error) {
+      handleDbError(res, error, 'Unable to verify email registration status.');
+    }
+  });
+
+  // Auth profile sync (creates profile atomically on first sign-in or guides unregistered login attempts to Sign Up)
   app.post('/api/auth/sync', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user!.uid;
@@ -89,11 +125,13 @@ async function startServer() {
       const displayName = (req.user!.name ?? '').trim();
       const body = req.body as {
         portal?: 'admin' | 'customer';
+        intent?: 'login' | 'signup';
         fullName?: string;
         phone?: string;
         registrationNote?: string;
       };
 
+      const intent = body.intent === 'login' ? 'login' : 'signup';
       const fullName = String(body.fullName ?? '').trim() || displayName || email.split('@')[0] || 'User';
       const tokenPhone = String(req.user!.phone_number ?? '').trim();
       const phone = String(body.phone ?? '').trim() || tokenPhone;
@@ -137,7 +175,12 @@ async function startServer() {
             .set(updateFields)
             .where(eq(profiles.id, existing.id))
             .returning();
-          return { profile: updated, bootstrappedOwner: false, autoLinkedCustomerName };
+          return {
+            profile: updated,
+            needsSignUp: false,
+            bootstrappedOwner: false,
+            autoLinkedCustomerName,
+          };
         }
 
         // Check pre-authorized admin/owner invitation by email
@@ -189,6 +232,17 @@ async function startServer() {
           }
         }
 
+        // On explicit Log In attempts, do not create an unverified pending profile yet if the email
+        // is completely unregistered and did not match an admin invite, owner bootstrap, or enrolled customer.
+        if (intent === 'login' && role === 'customer' && !customerId) {
+          return {
+            profile: null,
+            needsSignUp: true,
+            bootstrappedOwner: false,
+            autoLinkedCustomerName: null,
+          };
+        }
+
         const [inserted] = await tx
           .insert(profiles)
           .values({
@@ -207,8 +261,23 @@ async function startServer() {
           })
           .returning();
 
-        return { profile: inserted, bootstrappedOwner, autoLinkedCustomerName };
+        return {
+          profile: inserted,
+          needsSignUp: false,
+          bootstrappedOwner,
+          autoLinkedCustomerName,
+        };
       });
+
+      if (result.needsSignUp || !result.profile) {
+        res.json({
+          profile: null,
+          needsSignUp: true,
+          email,
+          displayName,
+        });
+        return;
+      }
 
       if (result.bootstrappedOwner) {
         await recordAuditLog({
@@ -240,7 +309,7 @@ async function startServer() {
         customerName = c?.fullName ?? null;
       }
 
-      res.json({ profile: { ...result.profile, customerName } });
+      res.json({ profile: { ...result.profile, customerName }, needsSignUp: false });
     } catch (error) {
       handleDbError(res, error, 'Unable to synchronize user profile.');
     }

@@ -13,20 +13,13 @@ import { MembersPage } from './pages/admin/MembersPage';
 import { AdminLoginPage } from './pages/auth/AdminLoginPage';
 import { CustomerLoginPage } from './pages/auth/CustomerLoginPage';
 import { PendingApprovalPage } from './pages/auth/PendingApprovalPage';
+import { FullPageLoader } from './components/FullPageLoader';
 import { CustomerAuctionsPage } from './pages/customer/CustomerAuctionsPage';
 import { CustomerChitsPage } from './pages/customer/CustomerChitsPage';
 import { CustomerDashboardPage } from './pages/customer/CustomerDashboardPage';
 import { CustomerPaymentsPage } from './pages/customer/CustomerPaymentsPage';
 import { CustomerPayoutsPage } from './pages/customer/CustomerPayoutsPage';
 import { CustomerProfilePage } from './pages/customer/CustomerProfilePage';
-
-function FullPageLoader() {
-  return (
-    <div className="min-h-screen flex items-center justify-center bg-[#F4F6F9] text-sm text-slate-500">
-      Loading Sri Kumaran Chits...
-    </div>
-  );
-}
 
 function AdminRoute({ children }: { children: ReactNode }) {
   const { profile, loading } = useAuth();
@@ -79,7 +72,7 @@ function RootRedirect() {
   if (profile && profile.role === 'customer') {
     return <Navigate to="/customer/pending" replace />;
   }
-  return <Navigate to="/admin/login" replace />;
+  return <Navigate to="/login" replace />;
 }
 
 export default function App() {
@@ -88,6 +81,7 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<RootRedirect />} />
+          <Route path="/login" element={<CustomerLoginPage />} />
           <Route path="/admin/login" element={<AdminLoginPage />} />
           <Route path="/customer/login" element={<CustomerLoginPage />} />
           <Route
