@@ -5,6 +5,7 @@ import { BrandLogo } from '../../components/BrandLogo';
 import { FullPageLoader } from '../../components/FullPageLoader';
 import { NoticeBanner } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
+import { sendAppPasswordReset } from '../../lib/firebase';
 import type { UserProfile } from '../../types';
 
 type AuthTab = 'login' | 'signup';
@@ -37,7 +38,10 @@ export function CustomerLoginPage() {
   const [registrationNote, setRegistrationNote] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
-  const [notice, setNotice] = useState<{ tone: 'info' | 'warning'; text: string } | null>(null);
+  const [sendingReset, setSendingReset] = useState(false);
+  const [notice, setNotice] = useState<{ tone: 'success' | 'info' | 'warning'; text: string } | null>(
+    null,
+  );
   const navigate = useNavigate();
 
   // If user is already authenticated in Firebase without a completed profile (e.g., redirected from Log In),
@@ -131,6 +135,46 @@ export function CustomerLoginPage() {
       routeSyncedProfile(outcome.profile);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleForgotOrSetPassword = async () => {
+    setNotice(null);
+    clearAuthError();
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setNotice({
+        tone: 'warning',
+        text: 'Enter your email address above, then click "Forgot / Set Password?" to receive a password email.',
+      });
+      return;
+    }
+    setSendingReset(true);
+    try {
+      await sendAppPasswordReset(cleanEmail);
+      setNotice({
+        tone: 'success',
+        text: `Password reset / setup email sent to ${cleanEmail}. Check your inbox (and spam folder) to set or reset your password.`,
+      });
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/user-not-found') {
+        guideToSignUp(cleanEmail);
+      } else if (code === 'auth/invalid-email') {
+        setNotice({ tone: 'warning', text: 'Enter a valid email address first.' });
+      } else if (code === 'auth/too-many-requests') {
+        setNotice({
+          tone: 'warning',
+          text: 'Too many requests. Wait a few minutes before requesting another password email.',
+        });
+      } else {
+        setNotice({
+          tone: 'warning',
+          text: err instanceof Error ? err.message : 'Unable to send password reset email.',
+        });
+      }
+    } finally {
+      setSendingReset(false);
     }
   };
 
@@ -391,6 +435,16 @@ export function CustomerLoginPage() {
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <div className="mt-1.5 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={handleForgotOrSetPassword}
+                        disabled={sendingReset || submitting}
+                        className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-2 disabled:opacity-60 cursor-pointer"
+                      >
+                        {sendingReset ? 'Sending password email...' : 'Forgot / Set Password?'}
                       </button>
                     </div>
                   </div>

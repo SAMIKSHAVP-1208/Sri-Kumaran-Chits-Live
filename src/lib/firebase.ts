@@ -2,8 +2,12 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
+  linkWithCredential,
+  reauthenticateWithPopup,
+  sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -42,6 +46,31 @@ export async function signUpWithEmail(email: string, password: string, fullName:
     await updateProfile(cred.user, { displayName: cleanName });
   }
   return cred;
+}
+
+export async function linkAppPassword(newPassword: string) {
+  await authPersistenceReady;
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error('Sign in with an active email account before setting an app password.');
+  }
+  const credential = EmailAuthProvider.credential(user.email, newPassword);
+  try {
+    await linkWithCredential(user, credential);
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'auth/requires-recent-login') {
+      await reauthenticateWithPopup(user, googleAuthProvider);
+      await linkWithCredential(user, EmailAuthProvider.credential(user.email, newPassword));
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function sendAppPasswordReset(email: string) {
+  await authPersistenceReady;
+  return sendPasswordResetEmail(auth, email.trim());
 }
 
 export const logOut = () => signOut(auth);

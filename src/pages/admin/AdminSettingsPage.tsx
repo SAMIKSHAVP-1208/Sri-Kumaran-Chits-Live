@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { BrandLogo } from '../../components/BrandLogo';
+import { SetAppPasswordCard } from '../../components/SetAppPasswordCard';
 import { NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
 import { apiDelete, apiGet, apiPost, apiPut, uploadAdminFile } from '../../services/api';
@@ -200,126 +201,130 @@ export function AdminSettingsPage() {
       {success && <NoticeBanner tone="success" message={success} onDismiss={() => setSuccess(null)} />}
 
       {section === 'business' && (
-        <form
-          onSubmit={handleSaveSettings}
-          className="bg-white border border-slate-200 rounded-xl p-6 max-w-2xl space-y-5"
-        >
-          <div className="flex flex-wrap items-center gap-5 pb-5 border-b border-slate-100">
-            <div className="p-2 bg-navy-900 rounded-full">
-              <BrandLogo src={form.logoUrl} alt={form.businessName} size="xl" />
-            </div>
-            <div className="space-y-2">
-              <p className="text-sm font-medium text-slate-900">Official Business Logo</p>
-              <p className="text-xs text-slate-500">
-                Displayed inside a clean circular mask without a white box or extra border.
-              </p>
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="px-3.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
-                  {uploadingLogo ? 'Uploading...' : 'Replace Logo'}
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    onChange={handleLogoUpload}
-                    disabled={uploadingLogo}
-                    className="hidden"
-                  />
-                </label>
-                {form.logoFileId && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        logoFileId: null,
-                        logoUrl: DEFAULT_LOGO_PATH,
-                      }))
-                    }
-                    className="text-xs text-slate-500 hover:text-slate-900 underline cursor-pointer"
-                  >
-                    Restore default emblem
-                  </button>
-                )}
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSaveSettings}
+            className="bg-white border border-slate-200 rounded-xl p-6 max-w-2xl space-y-5"
+          >
+            <div className="flex flex-wrap items-center gap-5 pb-5 border-b border-slate-100">
+              <div className="p-2 bg-navy-900 rounded-full">
+                <BrandLogo src={form.logoUrl} alt={form.businessName} size="xl" />
+              </div>
+              <div className="space-y-2">
+                <p className="text-sm font-medium text-slate-900">Official Business Logo</p>
+                <p className="text-xs text-slate-500">
+                  Displayed inside a clean circular mask without a white box or extra border.
+                </p>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="px-3.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
+                    {uploadingLogo ? 'Uploading...' : 'Replace Logo'}
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={handleLogoUpload}
+                      disabled={uploadingLogo}
+                      className="hidden"
+                    />
+                  </label>
+                  {form.logoFileId && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          logoFileId: null,
+                          logoUrl: DEFAULT_LOGO_PATH,
+                        }))
+                      }
+                      className="text-xs text-slate-500 hover:text-slate-900 underline cursor-pointer"
+                    >
+                      Restore default emblem
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Business Name</label>
+                <input
+                  type="text"
+                  value={form.businessName}
+                  onChange={(e) => setForm({ ...form, businessName: e.target.value })}
+                  required
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Tagline</label>
+                <input
+                  type="text"
+                  value={form.tagline}
+                  onChange={(e) => setForm({ ...form, tagline: e.target.value })}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Contact Number
+                </label>
+                <input
+                  type="tel"
+                  value={form.contactNumber}
+                  onChange={(e) => setForm({ ...form, contactNumber: e.target.value })}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Business Email
+                </label>
+                <input
+                  type="email"
+                  value={form.email}
+                  onChange={(e) => setForm({ ...form, email: e.target.value })}
+                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Business Name</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Office Address</label>
+              <textarea
+                rows={2}
+                value={form.address}
+                onChange={(e) => setForm({ ...form, address: e.target.value })}
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+
+            <div className="max-w-xs">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Currency</label>
               <input
                 type="text"
-                value={form.businessName}
-                onChange={(e) => setForm({ ...form, businessName: e.target.value })}
-                required
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                value="INR (₹ Indian Rupee)"
+                disabled
+                className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600"
               />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Tagline</label>
-              <input
-                type="text"
-                value={form.tagline}
-                onChange={(e) => setForm({ ...form, tagline: e.target.value })}
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-              />
+
+            <div className="pt-4 border-t border-slate-100 flex justify-end">
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 cursor-pointer"
+              >
+                {saving ? 'Saving...' : 'Save Business Settings'}
+              </button>
             </div>
-          </div>
+          </form>
 
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Contact Number
-              </label>
-              <input
-                type="tel"
-                value={form.contactNumber}
-                onChange={(e) => setForm({ ...form, contactNumber: e.target.value })}
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Business Email
-              </label>
-              <input
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Office Address</label>
-            <textarea
-              rows={2}
-              value={form.address}
-              onChange={(e) => setForm({ ...form, address: e.target.value })}
-              className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-            />
-          </div>
-
-          <div className="max-w-xs">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Currency</label>
-            <input
-              type="text"
-              value="INR (₹ Indian Rupee)"
-              disabled
-              className="w-full px-3.5 py-2 text-sm border border-slate-200 rounded-lg bg-slate-100 text-slate-600"
-            />
-          </div>
-
-          <div className="pt-4 border-t border-slate-100 flex justify-end">
-            <button
-              type="submit"
-              disabled={saving}
-              className="px-5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 cursor-pointer"
-            >
-              {saving ? 'Saving...' : 'Save Business Settings'}
-            </button>
-          </div>
-        </form>
+          <SetAppPasswordCard />
+        </div>
       )}
 
       {section === 'admins' && (

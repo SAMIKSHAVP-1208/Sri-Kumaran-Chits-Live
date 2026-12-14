@@ -5,6 +5,7 @@ import { BrandLogo } from '../../components/BrandLogo';
 import { FullPageLoader } from '../../components/FullPageLoader';
 import { NoticeBanner } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
+import { sendAppPasswordReset } from '../../lib/firebase';
 import type { UserProfile } from '../../types';
 
 export function AdminLoginPage() {
@@ -21,7 +22,9 @@ export function AdminLoginPage() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [sendingReset, setSendingReset] = useState(false);
   const [roleMessage, setRoleMessage] = useState<string | null>(null);
+  const [resetSuccess, setResetSuccess] = useState<string | null>(null);
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -80,6 +83,7 @@ export function AdminLoginPage() {
     }
     setSubmitting(true);
     setRoleMessage(null);
+    setResetSuccess(null);
     clearAuthError();
     try {
       const outcome = await signInWithEmailPortal('admin', email, password);
@@ -87,6 +91,39 @@ export function AdminLoginPage() {
       handleOutcomeProfile(outcome.profile, outcome.needsSignUp);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleForgotOrSetPassword = async () => {
+    setRoleMessage(null);
+    setResetSuccess(null);
+    clearAuthError();
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setRoleMessage(
+        'Enter your administrator email address above, then click "Forgot / Set Password?".',
+      );
+      return;
+    }
+    setSendingReset(true);
+    try {
+      await sendAppPasswordReset(cleanEmail);
+      setResetSuccess(
+        `Password reset / setup email sent to ${cleanEmail}. Check your inbox to set or reset your password.`,
+      );
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/invalid-email') {
+        setRoleMessage('Enter a valid email address first.');
+      } else if (code === 'auth/too-many-requests') {
+        setRoleMessage('Too many requests. Wait a few minutes before requesting another email.');
+      } else {
+        setRoleMessage(
+          err instanceof Error ? err.message : 'Unable to send password reset email.',
+        );
+      }
+    } finally {
+      setSendingReset(false);
     }
   };
 
@@ -139,6 +176,13 @@ export function AdminLoginPage() {
           <div className="mt-6 space-y-4">
             {authError && (
               <NoticeBanner tone="error" message={authError} onDismiss={clearAuthError} />
+            )}
+            {resetSuccess && (
+              <NoticeBanner
+                tone="success"
+                message={resetSuccess}
+                onDismiss={() => setResetSuccess(null)}
+              />
             )}
             {roleMessage && (
               <NoticeBanner
@@ -198,6 +242,16 @@ export function AdminLoginPage() {
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <div className="mt-1.5 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleForgotOrSetPassword}
+                    disabled={sendingReset || submitting}
+                    className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-2 disabled:opacity-60 cursor-pointer"
+                  >
+                    {sendingReset ? 'Sending password email...' : 'Forgot / Set Password?'}
                   </button>
                 </div>
               </div>
