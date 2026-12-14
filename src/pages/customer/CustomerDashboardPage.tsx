@@ -305,9 +305,6 @@ export function CustomerDashboardPage() {
                     </td>
                     <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                       Month {a.monthNumber}
-                      {a.isSpecialMonth && (
-                        <span className="text-xs text-gold-600 ml-1.5">· Special</span>
-                      )}
                     </td>
                     <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                       {formatDate(a.scheduledDate)}

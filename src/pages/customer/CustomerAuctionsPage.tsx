@@ -108,11 +108,6 @@ export function CustomerAuctionsPage() {
                   </td>
                   <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                     Month {a.monthNumber}
-                    {a.isSpecialMonth && (
-                      <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
-                        Special
-                      </span>
-                    )}
                   </td>
                   <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                     {formatDate(a.actualAuctionDate || a.scheduledDate)}
