@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Modal } from '../../components/Modal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiGet } from '../../services/api';
 import {
@@ -31,6 +32,7 @@ interface CustomerChit {
 
 export function CustomerChitsPage() {
   const [chits, setChits] = useState<CustomerChit[]>([]);
+  const [selectedChit, setSelectedChit] = useState<CustomerChit | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -85,7 +87,13 @@ export function CustomerChitsPage() {
                 <tr key={c.id}>
                   <td className="py-3.5 px-6 whitespace-nowrap">
                     <div className="flex items-center gap-2">
-                      <p className="font-medium text-slate-900">{c.chitGroupName}</p>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChit(c)}
+                        className="font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-2 text-left cursor-pointer"
+                      >
+                        {c.chitGroupName}
+                      </button>
                       <span
                         className={`inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded border ${
                           isFixed
@@ -157,6 +165,73 @@ export function CustomerChitsPage() {
           </table>
         </div>
       )}
+
+      <Modal
+        open={Boolean(selectedChit)}
+        onClose={() => setSelectedChit(null)}
+        title="Chit Group Details"
+        subtitle="Group summary"
+        maxWidth="md"
+      >
+        {selectedChit && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-200">
+              <div>
+                <p className="text-xs font-medium text-slate-500">Chit Name</p>
+                <p className="text-base font-semibold text-slate-900 mt-0.5">
+                  {selectedChit.chitGroupName}
+                </p>
+              </div>
+              <span
+                className={`inline-flex items-center px-2 py-0.5 text-xs font-medium rounded border shrink-0 ${
+                  selectedChit.chitType === 'fixed'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                }`}
+              >
+                {selectedChit.chitType === 'fixed' ? 'Fixed' : 'Auction'}
+              </span>
+            </div>
+
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 text-sm">
+              <div>
+                <dt className="text-xs text-slate-500">Total Chit Amount</dt>
+                <dd className="mt-0.5 font-semibold text-slate-900 tabular-money">
+                  {formatINR(selectedChit.chitAmount)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">Duration</dt>
+                <dd className="mt-0.5 font-medium text-slate-900 tabular-nums">
+                  {selectedChit.durationMonths} months
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">Start Date</dt>
+                <dd className="mt-0.5 font-medium text-slate-900">
+                  {formatDate(selectedChit.startDate)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-slate-500">Group Status</dt>
+                <dd className={`mt-0.5 ${getStatusTextClass(selectedChit.chitStatus)}`}>
+                  {selectedChit.chitStatus}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="flex justify-end pt-4 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSelectedChit(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
