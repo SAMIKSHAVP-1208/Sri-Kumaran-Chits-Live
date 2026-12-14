@@ -145,7 +145,7 @@ export function AdminDashboardPage() {
       link: '/admin/collections',
     },
     {
-      label: 'Upcoming Auctions',
+      label: 'Upcoming Schedule',
       value: String(summary.upcomingAuctions),
       link: '/admin/auctions',
     },
@@ -205,7 +205,7 @@ export function AdminDashboardPage() {
           {data.chitSummaries.length === 0 ? (
             <EmptyState
               title="No chit groups created yet"
-              description="Create your first chit group to generate its monthly auction schedule and begin enrolling members."
+              description="Create your first chit group to generate its monthly payout schedule and begin enrolling members."
               action={
                 <Link
                   to="/admin/chit-groups"
@@ -224,7 +224,7 @@ export function AdminDashboardPage() {
                     <th className="py-3 px-6">Chit Name</th>
                     <th className="py-3 px-4 text-right">Amount</th>
                     <th className="py-3 px-4 text-right">Slots</th>
-                    <th className="py-3 px-4 text-right">Auctions</th>
+                    <th className="py-3 px-4 text-right">Completed</th>
                     <th className="py-3 px-4 text-right">Collected</th>
                     <th className="py-3 px-6">Status</th>
                   </tr>
@@ -308,18 +308,18 @@ export function AdminDashboardPage() {
       <div className="grid lg:grid-cols-12 gap-6">
         <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-            <h2 className="text-sm font-semibold text-slate-900">Upcoming Auction Schedule</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Upcoming Monthly Schedule</h2>
             <Link
               to="/admin/auctions"
               className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
             >
-              Manage auctions
+              Manage schedule
             </Link>
           </div>
           {data.upcomingAuctions.length === 0 ? (
             <EmptyState
-              title="No upcoming auctions"
-              description="Scheduled monthly auctions will appear automatically once a chit group is created."
+              title="No upcoming scheduled months"
+              description="Monthly schedules will appear automatically once a chit group is created."
             />
           ) : (
             <div className="overflow-x-auto">
@@ -345,9 +345,6 @@ export function AdminDashboardPage() {
                       </td>
                       <td className="py-3 px-4 text-slate-700 whitespace-nowrap tabular-nums">
                         Month {a.monthNumber}
-                        {a.isSpecialMonth && (
-                          <span className="text-xs text-gold-600 ml-1.5">· Special</span>
-                        )}
                       </td>
                       <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                         {formatDate(a.scheduledDate)}

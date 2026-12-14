@@ -47,9 +47,9 @@ type DetailTab = 'overview' | 'members' | 'auctions' | 'collections' | 'payouts'
 const TABS: Array<{ id: DetailTab; label: string }> = [
   { id: 'overview', label: 'Overview' },
   { id: 'members', label: 'Members' },
-  { id: 'auctions', label: 'Monthly Auctions' },
+  { id: 'auctions', label: 'Monthly Schedule' },
   { id: 'collections', label: 'Collections' },
-  { id: 'payouts', label: 'Winner Payouts' },
+  { id: 'payouts', label: 'Recipient Payouts' },
 ];
 
 interface GroupDetailResponse {
@@ -683,9 +683,7 @@ export function ChitGroupDetailPage() {
                     : 'border-transparent text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {tab.id === 'auctions' && g.chitType === 'fixed'
-                  ? 'Monthly Schedule'
-                  : tab.label}
+                {tab.label}
               </button>
             );
           })}
@@ -776,7 +774,7 @@ export function ChitGroupDetailPage() {
 
             <div className="space-y-2">
               <div className="flex items-center justify-between text-sm">
-                <span className="text-slate-600">Auction Progress</span>
+                <span className="text-slate-600">Schedule Progress</span>
                 <span className="tabular-nums font-medium text-slate-900">
                   {g.finalizedAuctions} / {g.durationMonths} months ({auctionPct}%)
                 </span>
@@ -814,8 +812,8 @@ export function ChitGroupDetailPage() {
                   </p>
                   <p>
                     Month 2 and Month {g.durationMonths}
-                    {g.durationMonths === 2 ? ' (same final month, applied once)' : ''} are Special
-                    months with ₹0 discount and ₹0 owner commission.
+                    {g.durationMonths === 2 ? ' (same final month, applied once)' : ''} carry ₹0
+                    discount and ₹0 owner commission.
                   </p>
                 </>
               ) : (
@@ -877,9 +875,7 @@ export function ChitGroupDetailPage() {
                     <th className="py-3 px-4">Type / Share</th>
                     <th className="py-3 px-4">Customer(s)</th>
                     <th className="py-3 px-4">Joined</th>
-                    <th className="py-3 px-4">
-                      {g.chitType === 'fixed' ? 'Payout Status' : 'Auction Status'}
-                    </th>
+                    <th className="py-3 px-4">Payout Status</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-6 text-right">Joint Action</th>
                   </tr>
@@ -976,13 +972,7 @@ export function ChitGroupDetailPage() {
                         {formatDate(m.joiningDate)}
                       </td>
                       <td className="py-3.5 px-4 text-xs text-slate-600 whitespace-nowrap">
-                        {m.hasWon
-                          ? g.chitType === 'fixed'
-                            ? `Received Month ${m.wonMonthNumber}`
-                            : `Won Month ${m.wonMonthNumber}`
-                          : g.chitType === 'fixed'
-                            ? 'Pending payout'
-                            : 'Not yet won'}
+                        {m.hasWon ? `Payout Month ${m.wonMonthNumber}` : 'Pending payout'}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <select
@@ -1051,13 +1041,13 @@ export function ChitGroupDetailPage() {
           <div className="px-6 py-4 border-b border-slate-200">
             <h3 className="text-sm font-semibold text-slate-900">
               {g.chitType === 'fixed'
-                ? 'Monthly Payout & Calculation Schedule'
-                : 'Monthly Auction Schedule & Results'}
+                ? 'Monthly Schedule & Payouts'
+                : 'Monthly Schedule & Results'}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {g.chitType === 'fixed'
                 ? `Fixed 1.4% monthly formula using Month # (1–${g.durationMonths}), ${g.totalSlots} total slots, and ${formatINR(g.ownerCommission)} commission (₹0 discount & commission on Month 2${g.durationMonths > 2 ? ` & Month ${g.durationMonths}` : ''}). Finalized rows show locked snapshots.`
-                : `Calculations use the auction month number (M) and ${g.totalSlots} total slots (N), or an uploaded WhatsApp auction bid. Finalized rows show locked snapshots.`}
+                : `Calculations use Month # (M) and ${g.totalSlots} total slots (N). Finalized rows show locked snapshots.`}
             </p>
           </div>
           <div className="overflow-x-auto">
@@ -1065,12 +1055,8 @@ export function ChitGroupDetailPage() {
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                   <th className="py-3 px-6 whitespace-nowrap">Month #</th>
-                  <th className="py-3 px-3 whitespace-nowrap">
-                    {g.chitType === 'fixed' ? 'Payout Date' : 'Auction Date'}
-                  </th>
-                  <th className="py-3 px-3 whitespace-nowrap">
-                    {g.chitType === 'fixed' ? 'Payout Recipient' : 'Winner'}
-                  </th>
+                  <th className="py-3 px-3 whitespace-nowrap">Payout Date</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Payout Recipient / Slot</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">
                     {g.chitType === 'fixed' ? 'Discount' : 'Discount / Bid'}
                   </th>
@@ -1085,21 +1071,9 @@ export function ChitGroupDetailPage() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {auctionList.map((a) => (
-                  <tr
-                    key={a.id}
-                    className={
-                      a.isSpecialMonth
-                        ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                        : 'hover:bg-slate-50/70'
-                    }
-                  >
+                  <tr key={a.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap tabular-nums">
                       Month {a.monthNumber}
-                      {a.isSpecialMonth && (
-                        <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
-                          Special
-                        </span>
-                      )}
                     </td>
                     <td className="py-3 px-3 text-slate-600 whitespace-nowrap">
                       {formatDate(a.actualAuctionDate || a.scheduledDate)}
@@ -1292,7 +1266,7 @@ export function ChitGroupDetailPage() {
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <label className="text-sm font-medium text-slate-700 whitespace-nowrap">
-                Auction Month
+                Schedule Month
               </label>
               <select
                 value={selectedMonth}
@@ -1384,16 +1358,16 @@ export function ChitGroupDetailPage() {
       {activeTab === 'payouts' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200">
-            <h3 className="text-sm font-semibold text-slate-900">Winner Payouts</h3>
+            <h3 className="text-sm font-semibold text-slate-900">Recipient Payouts</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Tracked separately from monthly collections. Record full or partial winner
+              Tracked separately from monthly collections. Record full or partial recipient
               disbursements with optional proof attachments.
             </p>
           </div>
           {winnerPayouts.length === 0 ? (
             <EmptyState
-              title="No finalized auction winners yet"
-              description="Finalize a monthly auction in the Monthly Auctions tab to track the winner's Cash in Hand payout."
+              title="No finalized payouts yet"
+              description="Finalize a month in the Monthly Schedule tab to track the recipient's Cash in Hand payout."
             />
           ) : (
             <div className="divide-y divide-slate-100">
@@ -1425,7 +1399,7 @@ export function ChitGroupDetailPage() {
                             <span>— {row.winnerNames}</span>
                           </p>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            Auction Date: {formatDate(row.auctionDate)} · {row.payouts.length}{' '}
+                            Payout Date: {formatDate(row.auctionDate)} · {row.payouts.length}{' '}
                             disbursement{row.payouts.length === 1 ? '' : 's'}
                           </p>
                         </div>
@@ -1635,14 +1609,14 @@ export function ChitGroupDetailPage() {
             <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900 leading-relaxed">
               Sharing <strong>{formatMembershipLabel(selectedSlotNumber)}</strong> (50/50 split) with{' '}
               <strong>{selectedSlotExisting.customers[0]?.fullName}</strong>. Monthly installments
-              and any winning payout are split 50/50, and this slot still counts as 1 of{' '}
+              and any payout are split 50/50, and this slot still counts as 1 of{' '}
               {g.totalSlots} total slots.
             </div>
           )}
 
           {isJointEnroll && !isJoiningExistingSlot && (
             <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
-              Monthly installment and auction payout for{' '}
+              Monthly installment and monthly payout for{' '}
               <strong className="text-slate-800">{formatMembershipLabel(selectedSlotNumber)}</strong>{' '}
               will be split 50/50 between the 2 co-members while counting as 1 of {g.totalSlots}{' '}
               slots. You can pair both members now or enroll the second co-member later.
@@ -1950,7 +1924,7 @@ export function ChitGroupDetailPage() {
         <form onSubmit={handleSaveSchedule} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              Scheduled Auction Date
+              Scheduled Payout Date
             </label>
             <input
               type="date"
@@ -2056,7 +2030,7 @@ export function ChitGroupDetailPage() {
         open={Boolean(payoutModalRow)}
         onClose={() => setPayoutModalRow(null)}
         onSaved={() => {
-          setSuccess('Winner payout recorded.');
+          setSuccess('Recipient payout recorded.');
           void loadDetail();
         }}
         payoutRow={payoutModalRow}

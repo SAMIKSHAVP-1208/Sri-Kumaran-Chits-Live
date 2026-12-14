@@ -107,7 +107,7 @@ export function AdminCollectionsPage() {
       const res = await apiGet<{ payouts: WinnerPayoutSummaryRow[] }>(`/api/admin/payouts${qs}`);
       setPayouts(res.payouts);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load winner payouts.');
+      setError(err instanceof Error ? err.message : 'Unable to load recipient payouts.');
     } finally {
       setLoading(false);
     }
@@ -156,7 +156,7 @@ export function AdminCollectionsPage() {
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Winner Payouts
+            Recipient Payouts
           </button>
         </div>
 
@@ -172,7 +172,7 @@ export function AdminCollectionsPage() {
         <div className="bg-white border border-slate-200 rounded-xl">
           <EmptyState
             title="No chit groups available"
-            description="Create a chit group and enroll members before recording manual monthly collections or winner payouts."
+            description="Create a chit group and enroll members before recording manual monthly collections or recipient payouts."
             action={
               <Link
                 to="/admin/chit-groups"
@@ -210,7 +210,7 @@ export function AdminCollectionsPage() {
               {selectedGroup && (
                 <div>
                   <label className="block text-xs font-medium text-slate-500 mb-1">
-                    Auction Month
+                    Schedule Month
                   </label>
                   <select
                     value={selectedMonth}
@@ -357,11 +357,11 @@ export function AdminCollectionsPage() {
           </div>
         </>
       ) : (
-        /* Separate Winner Payouts View */
+        /* Separate Recipient Payouts View */
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">Winner Payout Ledger</h3>
+              <h3 className="text-sm font-semibold text-slate-900">Payout Ledger</h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 Maintained separately from monthly collections. Supports partial disbursements with
                 proof uploads.
@@ -385,8 +385,8 @@ export function AdminCollectionsPage() {
             <TableSkeleton rows={5} cols={6} />
           ) : payouts.length === 0 ? (
             <EmptyState
-              title="No finalized auction payouts yet"
-              description="Once a monthly auction winner is finalized, their calculated Cash in Hand will appear here for payout tracking."
+              title="No finalized payouts yet"
+              description="Once a monthly payout is finalized, the recipient's calculated Cash in Hand will appear here for payout tracking."
             />
           ) : (
             <div className="divide-y divide-slate-100">
@@ -468,7 +468,7 @@ export function AdminCollectionsPage() {
                       <div className="bg-slate-50 px-8 py-4 border-t border-slate-100">
                         {row.payouts.length === 0 ? (
                           <p className="text-xs text-slate-500">
-                            No payout entries recorded for this winner yet.
+                            No payout entries recorded for this recipient yet.
                           </p>
                         ) : (
                           <table className="w-full text-xs">
@@ -556,7 +556,7 @@ export function AdminCollectionsPage() {
         open={Boolean(payoutModalRow)}
         onClose={() => setPayoutModalRow(null)}
         onSaved={() => {
-          setSuccess('Winner payout recorded.');
+          setSuccess('Recipient payout recorded.');
           void loadPayouts();
         }}
         payoutRow={payoutModalRow}

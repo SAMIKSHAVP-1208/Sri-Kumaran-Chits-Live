@@ -31,7 +31,7 @@ export function CustomerAuctionsPage() {
   useEffect(() => {
     apiGet<{ auctions: CustomerAuction[] }>('/api/customer/auctions')
       .then((res) => setAuctions(res.auctions))
-      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load auction history.'))
+      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load monthly schedule.'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -52,9 +52,9 @@ export function CustomerAuctionsPage() {
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Auction &amp; Payout History</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Monthly Schedule &amp; Payouts</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Schedule and finalized calculation details for chit groups you participate in.
+            Monthly contribution and payout schedule for chit groups you participate in.
           </p>
         </div>
         {groupNames.length > 1 && (
@@ -75,8 +75,8 @@ export function CustomerAuctionsPage() {
 
       {filtered.length === 0 ? (
         <EmptyState
-          title="No auctions available"
-          description="Auction schedules and outcomes for your enrolled chit groups will appear here."
+          title="No monthly schedule available"
+          description="Monthly contribution and payout schedules for your enrolled chit groups will appear here."
         />
       ) : (
         <div className="overflow-x-auto">
@@ -86,7 +86,7 @@ export function CustomerAuctionsPage() {
                 <th className="py-3 px-6">Chit Name</th>
                 <th className="py-3 px-4">Month</th>
                 <th className="py-3 px-4">Date</th>
-                <th className="py-3 px-4">Recipient / Winning Slot</th>
+                <th className="py-3 px-4">Payout Recipient / Slot</th>
                 <th className="py-3 px-4 text-right">Discount</th>
                 <th className="py-3 px-4 text-right">Monthly Pay</th>
                 <th className="py-3 px-4 text-right">Payout Amount</th>

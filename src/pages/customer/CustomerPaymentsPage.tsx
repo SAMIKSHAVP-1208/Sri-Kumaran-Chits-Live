@@ -81,7 +81,7 @@ export function CustomerPaymentsPage() {
         {rows.length === 0 ? (
           <EmptyState
             title="No payment statements yet"
-            description="Your monthly installment dues and payment records will appear once an auction is finalized or a payment is recorded."
+            description="Your monthly installment dues and payment records will appear once a monthly schedule is finalized or a payment is recorded."
           />
         ) : (
           <div className="overflow-x-auto">

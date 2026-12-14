@@ -466,7 +466,7 @@ router.get('/auctions', async (req: AuthRequest, res) => {
         resultLabel:
           a.status === 'Finalized'
             ? isMyWin
-              ? `${chitType === 'fixed' ? 'Payout to your slot' : 'Won by your slot'} (Slot #${String(winNum ?? 0).padStart(2, '0')})`
+              ? `Payout to your slot (Slot #${String(winNum ?? 0).padStart(2, '0')})`
               : `Slot #${String(winNum ?? 0).padStart(2, '0')}`
             : 'Scheduled',
         ...preview,
@@ -475,7 +475,7 @@ router.get('/auctions', async (req: AuthRequest, res) => {
 
     res.json({ auctions: items });
   } catch (error) {
-    handleDbError(res, error, 'Unable to load auction history.');
+    handleDbError(res, error, 'Unable to load monthly schedule.');
   }
 });
 

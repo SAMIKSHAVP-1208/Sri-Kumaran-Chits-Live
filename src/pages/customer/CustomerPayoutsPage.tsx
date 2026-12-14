@@ -64,8 +64,8 @@ export function CustomerPayoutsPage() {
       {payouts.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-xl">
           <EmptyState
-            title="No winning auction payouts yet"
-            description="When your individual or shared joint membership wins a monthly auction, your calculated Cash in Hand and disbursement history will appear here."
+            title="No payout records yet"
+            description="When your individual or shared joint membership is assigned as a monthly Payout Recipient, your calculated Cash in Hand and disbursement history will appear here."
           />
         </div>
       ) : (
@@ -86,7 +86,7 @@ export function CustomerPayoutsPage() {
                       Joint · 50/50
                     </span>
                   )}
-                  <span>· Won on {formatDate(row.auctionDate)}</span>
+                  <span>· Payout Date {formatDate(row.auctionDate)}</span>
                 </p>
               </div>
               <span className={`text-sm ${getStatusTextClass(row.status)}`}>{row.status}</span>

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Gavel,
+  CalendarDays,
   IndianRupee,
   Layers,
   LayoutDashboard,
@@ -19,7 +19,7 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/admin/chit-groups', label: 'Chit Groups', icon: Layers, end: false },
   { to: '/admin/members', label: 'Members', icon: Users, end: false },
-  { to: '/admin/auctions', label: 'Monthly Auctions', icon: Gavel, end: false },
+  { to: '/admin/auctions', label: 'Monthly Schedule', icon: CalendarDays, end: false },
   { to: '/admin/collections', label: 'Collections & Payments', icon: IndianRupee, end: false },
   { to: '/admin/settings', label: 'Settings', icon: Settings, end: false },
 ];
@@ -29,7 +29,7 @@ function getPageTitle(pathname: string): string {
   if (pathname.startsWith('/admin/chit-groups/')) return 'Chit Group Details';
   if (pathname.startsWith('/admin/chit-groups')) return 'Chit Groups';
   if (pathname.startsWith('/admin/members')) return 'Members';
-  if (pathname.startsWith('/admin/auctions')) return 'Monthly Auctions';
+  if (pathname.startsWith('/admin/auctions')) return 'Monthly Schedule';
   if (pathname.startsWith('/admin/collections')) return 'Collections & Payments';
   if (pathname.startsWith('/admin/settings')) return 'Settings';
   return 'Admin Portal';

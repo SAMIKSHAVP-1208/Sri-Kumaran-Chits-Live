@@ -406,7 +406,7 @@ export function ChitGroupsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? `Edit ${editing.name}` : 'Create New Chit Group'}
-        subtitle="Use a unique chit name. Historical finalized auction snapshots are never altered by edits."
+        subtitle="Use a unique chit name. Historical finalized payout snapshots are never altered by edits."
         maxWidth="4xl"
       >
         <form onSubmit={handleSave} className="space-y-4">
@@ -625,8 +625,8 @@ export function ChitGroupsPage() {
                   <p className="text-[11px] text-slate-500 mt-0.5">
                     1.4% monthly interest ({formatINR(schedulePreview[0].interestAmount)}) ·{' '}
                     {form.totalSlots} slots · Commission{' '}
-                    {formatINR(form.ownerCommission === '' ? 0 : form.ownerCommission)} · Special
-                    months (₹0 discount &amp; commission):{' '}
+                    {formatINR(form.ownerCommission === '' ? 0 : form.ownerCommission)} · ₹0
+                    discount &amp; commission on{' '}
                     {Number(form.durationMonths) === 1
                       ? 'Month 1'
                       : Number(form.durationMonths) === 2
@@ -650,17 +650,9 @@ export function ChitGroupsPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {schedulePreview.map((row) => (
-                      <tr
-                        key={row.monthNumber}
-                        className={row.isSpecialMonth ? 'bg-amber-50/60' : undefined}
-                      >
+                      <tr key={row.monthNumber}>
                         <td className="py-2 px-3 font-medium text-slate-900 tabular-nums whitespace-nowrap">
                           Month {row.monthNumber}
-                          {row.isSpecialMonth && (
-                            <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
-                              Special
-                            </span>
-                          )}
                         </td>
                         <td className="py-2 px-3 text-right tabular-money text-slate-600 whitespace-nowrap">
                           {formatINR(row.discountAmount)}

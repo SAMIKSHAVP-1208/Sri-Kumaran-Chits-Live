@@ -99,7 +99,7 @@ export function ReassignRecipientModal({
         {!isScheduled && (
           <NoticeBanner
             tone="info"
-            message="Reassigning a finalized month updates the schedule recipient, Winner Payouts ledger, and member payout status automatically."
+            message="Reassigning a finalized month updates the schedule recipient, Recipient Payouts ledger, and member payout status automatically."
           />
         )}
 

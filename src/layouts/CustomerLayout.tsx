@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Award,
-  Gavel,
+  CalendarDays,
   IndianRupee,
   Layers,
   LayoutDashboard,
@@ -17,7 +17,7 @@ import { useAuth } from '../contexts/AuthContext';
 const CUSTOMER_NAV_ITEMS = [
   { to: '/customer', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/customer/chits', label: 'My Chits', icon: Layers, end: false },
-  { to: '/customer/auctions', label: 'Auction History', icon: Gavel, end: false },
+  { to: '/customer/auctions', label: 'Monthly Schedule', icon: CalendarDays, end: false },
   { to: '/customer/payments', label: 'My Payments', icon: IndianRupee, end: false },
   { to: '/customer/payouts', label: 'Payout Details', icon: Award, end: false },
   { to: '/customer/profile', label: 'My Profile', icon: UserCircle, end: false },
@@ -26,7 +26,7 @@ const CUSTOMER_NAV_ITEMS = [
 function getCustomerPageTitle(pathname: string): string {
   if (pathname === '/customer') return 'Dashboard';
   if (pathname.startsWith('/customer/chits')) return 'My Chits';
-  if (pathname.startsWith('/customer/auctions')) return 'Auction History';
+  if (pathname.startsWith('/customer/auctions')) return 'Monthly Schedule';
   if (pathname.startsWith('/customer/payments')) return 'My Payments';
   if (pathname.startsWith('/customer/payouts')) return 'Payout Details';
   if (pathname.startsWith('/customer/profile')) return 'My Profile';

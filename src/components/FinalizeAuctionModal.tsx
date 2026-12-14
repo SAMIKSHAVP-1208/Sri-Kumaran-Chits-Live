@@ -434,10 +434,7 @@ export function FinalizeAuctionModal({
         <div className="mb-4">
           <NoticeBanner
             tone="info"
-            message={
-              p.specialMonthReason ||
-              'Special month rule applied: Discount is ₹0 and Owner Commission is ₹0.'
-            }
+            message="Month 2 / Final month rule applied: Discount is ₹0 and Owner Commission is ₹0."
           />
         </div>
       )}
@@ -465,7 +462,7 @@ export function FinalizeAuctionModal({
           <dt className="text-slate-600">
             {hasCustomBid
               ? 'Winning Bid / Discount (Custom)'
-              : `Discount ${p.isSpecialMonth ? '(Special Month)' : `(× ${p.discountMultiplier})`}`}
+              : `Discount ${p.isSpecialMonth ? '(₹0 Rule)' : `(× ${p.discountMultiplier})`}`}
           </dt>
           <dd className="tabular-money text-slate-900">{formatINR(p.discountAmount)}</dd>
         </div>

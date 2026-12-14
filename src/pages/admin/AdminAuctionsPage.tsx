@@ -39,7 +39,7 @@ export function AdminAuctionsPage() {
   const [schedSaving, setSchedSaving] = useState(false);
 
   const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
-  const isFixedOnlyView = selectedGroup?.chitType === 'fixed';
+  void selectedGroup;
 
   const loadGroups = useCallback(async () => {
     try {
@@ -151,9 +151,9 @@ export function AdminAuctionsPage() {
       />
 
       <p className="text-sm text-slate-600">
-        {isFixedOnlyView
-          ? 'Monthly Payout Schedule calculated with the fixed 1.4% monthly formula (₹0 discount & commission on Month 2 and the final month). Record which slot received each month’s payout.'
-          : 'View monthly auction and fixed payout schedules. For auction-based groups, upload a WhatsApp screenshot, PDF, or text file to auto-fill bids and winning member.'}
+        Monthly Schedule &amp; Payouts calculated with the fixed 1.4% monthly formula (₹0 discount
+        &amp; commission on Month 2 and the final month). Record which slot received each month’s
+        payout.
       </p>
 
       {error && <NoticeBanner tone="error" message={error} onDismiss={() => setError(null)} />}
@@ -169,7 +169,7 @@ export function AdminAuctionsPage() {
             <option value="">All Active Chit Groups</option>
             {groups.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.name} ({g.chitType === 'fixed' ? 'Fixed' : 'Auction'})
+                {g.name}
               </option>
             ))}
           </select>
@@ -214,12 +214,10 @@ export function AdminAuctionsPage() {
                 <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                   <th className="py-3 px-6">Chit Name</th>
                   <th className="py-3 px-4">Month</th>
-                  <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Date' : 'Date'}</th>
-                  <th className="py-3 px-4">{isFixedOnlyView ? 'Payout Recipient' : 'Winner / Recipient'}</th>
+                  <th className="py-3 px-4">Payout Date</th>
+                  <th className="py-3 px-4">Payout Recipient / Slot</th>
                   <th className="py-3 px-4 text-right">Interest</th>
-                  <th className="py-3 px-4 text-right">
-                    {isFixedOnlyView ? 'Discount' : 'Discount / Bid'}
-                  </th>
+                  <th className="py-3 px-4 text-right">Discount</th>
                   <th className="py-3 px-4 text-right">Monthly Pay</th>
                   <th className="py-3 px-4 text-right">Cash in Hand</th>
                   <th className="py-3 px-4">Status</th>
@@ -230,14 +228,7 @@ export function AdminAuctionsPage() {
                 {auctions.map((a) => {
                   const rowFixed = a.chitType === 'fixed';
                   return (
-                    <tr
-                      key={a.id}
-                      className={
-                        a.isSpecialMonth
-                          ? 'bg-amber-50/40 hover:bg-amber-50/70'
-                          : 'hover:bg-slate-50/70'
-                      }
-                    >
+                    <tr key={a.id} className="hover:bg-slate-50/70">
                       <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
                         <div className="flex items-center gap-2">
                           <Link
@@ -255,11 +246,6 @@ export function AdminAuctionsPage() {
                       </td>
                       <td className="py-3 px-4 text-slate-800 tabular-nums whitespace-nowrap">
                         Month {a.monthNumber}/{a.durationMonths}
-                        {a.isSpecialMonth && (
-                          <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 border border-amber-200">
-                            Special
-                          </span>
-                        )}
                       </td>
                       <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
                         {formatDate(a.actualAuctionDate || a.scheduledDate)}
@@ -389,7 +375,7 @@ export function AdminAuctionsPage() {
                               onClick={() => void openFinalize(a)}
                               className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
                             >
-                              {rowFixed ? 'Record Payout' : 'Record Winner'}
+                              Record Payout
                             </button>
                           </div>
                         ) : (
@@ -415,7 +401,7 @@ export function AdminAuctionsPage() {
         <form onSubmit={handleSaveSchedule} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              {editSched?.chitType === 'fixed' ? 'Scheduled Payout Date' : 'Scheduled Auction Date'}
+              Scheduled Payout Date
             </label>
             <input
               type="date"
@@ -472,11 +458,7 @@ export function AdminAuctionsPage() {
           setFinalizeProofFile(null);
         }}
         onFinalized={() => {
-          setSuccess(
-            finalizeTarget?.chitType === 'fixed'
-              ? 'Monthly fixed payout recorded and locked.'
-              : 'Auction finalized and snapshot saved.',
-          );
+          setSuccess('Monthly payout recorded and snapshot saved.');
           void loadAuctions();
         }}
         auction={finalizeTarget}

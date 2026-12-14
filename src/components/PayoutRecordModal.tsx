@@ -92,7 +92,7 @@ export function PayoutRecordModal({ open, onClose, onSaved, payoutRow }: PayoutR
         setOverpaymentWarning(err.message);
         return;
       }
-      setError(err instanceof Error ? err.message : 'Unable to record winner payout.');
+      setError(err instanceof Error ? err.message : 'Unable to record recipient payout.');
     } finally {
       setSaving(false);
     }
@@ -102,7 +102,7 @@ export function PayoutRecordModal({ open, onClose, onSaved, payoutRow }: PayoutR
     <Modal
       open={open}
       onClose={onClose}
-      title="Record Winner Payout"
+      title="Record Recipient Payout"
       subtitle={`${payoutRow.chitGroupName} · Month ${payoutRow.monthNumber} · ${formatMembershipLabel(payoutRow.membershipNumber)} (${payoutRow.winnerNames})`}
       maxWidth="lg"
     >
@@ -142,7 +142,7 @@ export function PayoutRecordModal({ open, onClose, onSaved, payoutRow }: PayoutR
         {payoutRow.winnerCustomers.length > 0 && (
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              Paid To {payoutRow.winnerCustomers.length === 2 ? '(Joint Winner)' : ''}
+              Paid To {payoutRow.winnerCustomers.length === 2 ? '(Joint Recipients)' : ''}
             </label>
             <select
               value={paidToCustomerId}
@@ -306,7 +306,7 @@ export function PayoutRecordModal({ open, onClose, onSaved, payoutRow }: PayoutR
             disabled={saving || uploading}
             className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-60 cursor-pointer"
           >
-            {saving ? 'Recording...' : 'Save Winner Payout'}
+            {saving ? 'Recording...' : 'Save Payout'}
           </button>
         </div>
       </form>

@@ -100,7 +100,7 @@ export function CustomerDashboardPage() {
   const cards = [
     { label: 'Active Chits', value: String(data.summary.activeChits), link: '/customer/chits' },
     {
-      label: 'Upcoming Auctions',
+      label: 'Upcoming Schedule',
       value: String(data.summary.upcomingAuctions),
       link: '/customer/auctions',
     },
@@ -179,7 +179,7 @@ export function CustomerDashboardPage() {
                   <th className="py-3 px-4">Slot #</th>
                   <th className="py-3 px-4">Share</th>
                   <th className="py-3 px-4 text-right">Monthly Installment</th>
-                  <th className="py-3 px-4 text-right">Auction Payout</th>
+                  <th className="py-3 px-4 text-right">Slot Payout</th>
                   <th className="py-3 px-6">Status</th>
                 </tr>
               </thead>
@@ -235,14 +235,14 @@ export function CustomerDashboardPage() {
                             {formatINR(slot.myPayoutShare)}
                           </span>
                           <span className="block text-[11px] text-slate-500">
-                            Won Month {slot.wonMonthNumber}
+                            Payout Month {slot.wonMonthNumber}
                             {slot.isJoint && slot.wonSlotCashInHand
                               ? ` · 50% of ${formatINR(slot.wonSlotCashInHand)}`
                               : ''}
                           </span>
                         </>
                       ) : (
-                        <span className="text-xs text-slate-400">Not yet won</span>
+                        <span className="text-xs text-slate-400">Pending payout</span>
                       )}
                     </td>
                     <td
@@ -260,18 +260,18 @@ export function CustomerDashboardPage() {
 
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">Upcoming Auctions</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Monthly Schedule</h2>
           <Link
             to="/customer/auctions"
             className="text-xs font-medium text-blue-700 hover:text-blue-800"
           >
-            View history
+            View schedule
           </Link>
         </div>
         {data.upcomingAuctions.length === 0 ? (
           <EmptyState
-            title="No upcoming auctions"
-            description="Scheduled auctions for your enrolled chit groups will appear here."
+            title="No upcoming scheduled months"
+            description="Monthly contribution and payout schedules for your enrolled chit groups will appear here."
           />
         ) : (
           <div className="overflow-x-auto">
@@ -281,7 +281,7 @@ export function CustomerDashboardPage() {
                   <th className="py-3 px-6">Chit Name</th>
                   <th className="py-3 px-4">Slot #</th>
                   <th className="py-3 px-4">Month</th>
-                  <th className="py-3 px-4">Auction Date</th>
+                  <th className="py-3 px-4">Payout Date</th>
                   <th className="py-3 px-4">Due Date</th>
                   <th className="py-3 px-4 text-right">Est. Monthly Share</th>
                   <th className="py-3 px-6 text-right">Est. Payout Share</th>
