@@ -145,6 +145,14 @@ export interface AuctionItem {
   winningMembershipId: string | null;
   winningMembershipNumber: number | null;
   winningCustomersSnapshot: string | null;
+  recipientSummary?: {
+    slotNumber: number;
+    membershipId: string | null;
+    names: string | null;
+    isJoint: boolean;
+    isWithdrawn: boolean;
+    isReassigned: boolean;
+  };
   isSpecialMonth: boolean;
   chitAmountSnapshot: string | null;
   totalSlotsSnapshot: number | null;

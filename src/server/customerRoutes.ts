@@ -420,8 +420,13 @@ router.get('/auctions', async (req: AuthRequest, res) => {
 
     const items = data.groupAuctions.map((a) => {
       const g = data.groupMap.get(a.chitGroupId)!;
-      const isMyWin = Boolean(a.winningMembershipId && myMembershipSet.has(a.winningMembershipId));
-      const winNum = a.winningMembershipId ? (winNumMap.get(a.winningMembershipId) ?? null) : null;
+      const isMyWin = Boolean(
+        a.status === 'Finalized' && a.winningMembershipId && myMembershipSet.has(a.winningMembershipId),
+      );
+      const winNum =
+        a.status === 'Finalized' && a.winningMembershipId
+          ? (winNumMap.get(a.winningMembershipId) ?? null)
+          : null;
       const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
       const preview =
         a.status === 'Finalized'

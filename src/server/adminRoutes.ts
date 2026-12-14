@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import Decimal from 'decimal.js';
 import { Type } from '@google/genai';
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   adminInvitations,
@@ -143,10 +143,101 @@ async function autoLinkPendingProfilesToCustomer(
 const router = Router();
 router.use(requireAuth, requireAdmin);
 
+type AuctionRecipientSummary = {
+  slotNumber: number;
+  membershipId: string | null;
+  names: string | null;
+  isJoint: boolean;
+  isWithdrawn: boolean;
+  isReassigned: boolean;
+};
+
+type SlotRecipientLookup = {
+  id: string;
+  membershipNumber: number;
+  status: string;
+  isJoint: boolean;
+  customers: Array<{ fullName: string }>;
+};
+
+function buildAuctionRecipientSummary(
+  a: typeof auctions.$inferSelect,
+  byId: Map<string, SlotRecipientLookup>,
+  byNumber: Map<number, SlotRecipientLookup>,
+): AuctionRecipientSummary {
+  if (a.winningMembershipId) {
+    const target = byId.get(a.winningMembershipId);
+    if (target) {
+      const liveNames = target.customers.map((c) => c.fullName).join(' & ') || null;
+      return {
+        slotNumber: target.membershipNumber,
+        membershipId: target.id,
+        names: liveNames || a.winningCustomersSnapshot || null,
+        isJoint: target.isJoint,
+        isWithdrawn: target.status === 'Withdrawn',
+        isReassigned: target.membershipNumber !== a.monthNumber,
+      };
+    }
+    return {
+      slotNumber: a.monthNumber,
+      membershipId: a.winningMembershipId,
+      names: a.winningCustomersSnapshot ?? null,
+      isJoint: false,
+      isWithdrawn: false,
+      isReassigned: false,
+    };
+  }
+
+  const autoSlot = byNumber.get(a.monthNumber);
+  if (autoSlot && autoSlot.status !== 'Withdrawn' && autoSlot.customers.length > 0) {
+    return {
+      slotNumber: autoSlot.membershipNumber,
+      membershipId: autoSlot.id,
+      names: autoSlot.customers.map((c) => c.fullName).join(' & '),
+      isJoint: autoSlot.isJoint,
+      isWithdrawn: false,
+      isReassigned: false,
+    };
+  }
+
+  return {
+    slotNumber: a.monthNumber,
+    membershipId: null,
+    names: null,
+    isJoint: false,
+    isWithdrawn: Boolean(autoSlot && autoSlot.status === 'Withdrawn'),
+    isReassigned: false,
+  };
+}
+
+async function syncAuctionWinnerSnapshotsForMembership(
+  executor: Pick<typeof db, 'select' | 'update'>,
+  membershipId: string,
+) {
+  const links = await executor
+    .select({ fullName: customers.fullName })
+    .from(membershipCustomers)
+    .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+    .where(eq(membershipCustomers.membershipId, membershipId))
+    .orderBy(asc(membershipCustomers.slotPosition));
+
+  if (links.length === 0) return;
+
+  const snapshot = links.map((l) => l.fullName).join(' & ');
+  await executor
+    .update(auctions)
+    .set({
+      winningCustomersSnapshot: snapshot,
+      updatedAt: new Date(),
+    })
+    .where(eq(auctions.winningMembershipId, membershipId));
+}
+
 function formatAuctionWithGroup(
   a: typeof auctions.$inferSelect,
   g: typeof chitGroups.$inferSelect,
   winningMembershipNumber: number | null,
+  recipientSummary?: AuctionRecipientSummary,
 ) {
   const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
   const slotsCount = a.status === 'Finalized' && a.totalSlotsSnapshot ? a.totalSlotsSnapshot : g.totalSlots;
@@ -211,6 +302,7 @@ function formatAuctionWithGroup(
     winningMembershipId: a.winningMembershipId,
     winningMembershipNumber,
     winningCustomersSnapshot: a.winningCustomersSnapshot,
+    recipientSummary,
     isSpecialMonth: a.status === 'Finalized' ? a.isSpecialMonth : preview.isSpecialMonth,
     chitAmountSnapshot: a.chitAmountSnapshot,
     totalSlotsSnapshot: a.totalSlotsSnapshot,
@@ -699,11 +791,17 @@ router.get('/chit-groups/:id', async (req: AuthRequest, res) => {
       };
     });
 
+    const membershipByIdMap = new Map(hydratedMemberships.map((m) => [m.id, m]));
+    const membershipByNumberMap = new Map(
+      hydratedMemberships.map((m) => [m.membershipNumber, m]),
+    );
+
     const hydratedAuctions = groupAuctions.map((a) =>
       formatAuctionWithGroup(
         a,
         group,
         a.winningMembershipId ? (membershipNumberMap.get(a.winningMembershipId) ?? null) : null,
+        buildAuctionRecipientSummary(a, membershipByIdMap, membershipByNumberMap),
       ),
     );
 
@@ -1360,6 +1458,14 @@ router.put('/customers/:id', async (req: AuthRequest, res) => {
       return;
     }
 
+    const linkedMemberships = await db
+      .select({ membershipId: membershipCustomers.membershipId })
+      .from(membershipCustomers)
+      .where(eq(membershipCustomers.customerId, updated.id));
+    for (const lm of linkedMemberships) {
+      await syncAuctionWinnerSnapshotsForMembership(db, lm.membershipId);
+    }
+
     const autoLinkedCount = await autoLinkPendingProfilesToCustomer(updated, req.profile);
 
     await recordAuditLog({
@@ -1843,6 +1949,8 @@ router.post('/chit-groups/:groupId/memberships', async (req: AuthRequest, res) =
           isPrimary: existingLinks.length === 0,
         });
 
+        await syncAuctionWinnerSnapshotsForMembership(tx, existingSlot.id);
+
         return {
           membership: existingSlot,
           groupName: groupRow.name,
@@ -1971,6 +2079,8 @@ router.post('/memberships/:id/customers', async (req: AuthRequest, res) => {
         isPrimary: existingLinks.length === 0,
       });
 
+      await syncAuctionWinnerSnapshotsForMembership(tx, membershipId);
+
       return {
         customerName: cust.fullName,
         membershipNumber: mRow.membership_number,
@@ -2053,7 +2163,12 @@ router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest,
         const [winRow] = await tx
           .select({ count: sql<number>`count(*)::int` })
           .from(auctions)
-          .where(eq(auctions.winningMembershipId, membershipId));
+          .where(
+            and(
+              eq(auctions.winningMembershipId, membershipId),
+              eq(auctions.status, 'Finalized'),
+            ),
+          );
 
         if (
           Number(payRow?.count ?? 0) > 0 ||
@@ -2064,6 +2179,21 @@ router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest,
             'CONFLICT:Cannot remove the only member from a slot that has recorded payments, payouts, or an auction win. Mark the membership as Withdrawn instead.',
           );
         }
+
+        // Clear any scheduled recipient override referencing this slot before deleting it
+        await tx
+          .update(auctions)
+          .set({
+            winningMembershipId: null,
+            winningCustomersSnapshot: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(auctions.winningMembershipId, membershipId),
+              eq(auctions.status, 'Scheduled'),
+            ),
+          );
 
         await tx.delete(memberships).where(eq(memberships.id, membershipId));
 
@@ -2092,6 +2222,8 @@ router.delete('/memberships/:id/customers/:customerId', async (req: AuthRequest,
           .set({ isPrimary: true, slotPosition: 1 })
           .where(eq(membershipCustomers.id, remaining.id));
       }
+
+      await syncAuctionWinnerSnapshotsForMembership(tx, membershipId);
 
       return {
         customerName: cust?.fullName ?? 'Member',
@@ -2186,6 +2318,22 @@ router.put('/memberships/:id', async (req: AuthRequest, res) => {
       })
       .where(eq(memberships.id, membershipId))
       .returning();
+
+    if (updated.status === 'Withdrawn') {
+      await db
+        .update(auctions)
+        .set({
+          winningMembershipId: null,
+          winningCustomersSnapshot: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(auctions.winningMembershipId, updated.id),
+            eq(auctions.status, 'Scheduled'),
+          ),
+        );
+    }
 
     await recordAuditLog({
       actor: req.profile,
@@ -2381,7 +2529,12 @@ export async function handleReassignSlot(req: AuthRequest, res: import('express'
         const [winRow] = await tx
           .select({ count: sql<number>`count(*)::int` })
           .from(auctions)
-          .where(eq(auctions.winningMembershipId, sourceMembership.id));
+          .where(
+            and(
+              eq(auctions.winningMembershipId, sourceMembership.id),
+              eq(auctions.status, 'Finalized'),
+            ),
+          );
         if (Number(winRow?.count ?? 0) > 0) {
           throw new Error(
             `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because this joint slot has already won an auction.`,
@@ -2437,6 +2590,8 @@ export async function handleReassignSlot(req: AuthRequest, res: import('express'
             .where(eq(membershipCustomers.id, remaining.id));
         }
 
+        await syncAuctionWinnerSnapshotsForMembership(tx, sourceMembership.id);
+
         return {
           membershipId: createdSlot.id,
           slotNumber: targetSlotNumber,
@@ -2485,7 +2640,12 @@ export async function handleReassignSlot(req: AuthRequest, res: import('express'
       const [winRow] = await tx
         .select({ count: sql<number>`count(*)::int` })
         .from(auctions)
-        .where(eq(auctions.winningMembershipId, sourceMembership.id));
+        .where(
+          and(
+            eq(auctions.winningMembershipId, sourceMembership.id),
+            eq(auctions.status, 'Finalized'),
+          ),
+        );
       if (Number(winRow?.count ?? 0) > 0) {
         throw new Error(
           `CONFLICT:Cannot move ${movingCustomerName} out of Slot #${fromSlotNumber} because Slot #${fromSlotNumber} has already won an auction.`,
@@ -2548,6 +2708,19 @@ export async function handleReassignSlot(req: AuthRequest, res: import('express'
         .where(eq(memberships.id, targetMembership.id));
 
       if (sourceLinks.length === 1) {
+        await tx
+          .update(auctions)
+          .set({
+            winningMembershipId: null,
+            winningCustomersSnapshot: null,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(auctions.winningMembershipId, sourceMembership.id),
+              eq(auctions.status, 'Scheduled'),
+            ),
+          );
         await tx.delete(memberships).where(eq(memberships.id, sourceMembership.id));
       } else {
         const remaining = sourceLinks.find((l) => l.id !== movingLink.id);
@@ -2557,7 +2730,10 @@ export async function handleReassignSlot(req: AuthRequest, res: import('express'
             .set({ slotPosition: 1, isPrimary: true })
             .where(eq(membershipCustomers.id, remaining.id));
         }
+        await syncAuctionWinnerSnapshotsForMembership(tx, sourceMembership.id);
       }
+
+      await syncAuctionWinnerSnapshotsForMembership(tx, targetMembership.id);
 
       return {
         membershipId: targetMembership.id,
@@ -2622,11 +2798,40 @@ router.get('/auctions', async (req: AuthRequest, res) => {
         .select()
         .from(auctions)
         .orderBy(asc(auctions.scheduledDate), asc(auctions.monthNumber)),
-      db.select({ id: memberships.id, membershipNumber: memberships.membershipNumber }).from(memberships),
+      db
+        .select({
+          id: memberships.id,
+          chitGroupId: memberships.chitGroupId,
+          membershipNumber: memberships.membershipNumber,
+          status: memberships.status,
+        })
+        .from(memberships),
     ]);
 
+    const mcMap = await getMembershipCustomersMap(allMemberships.map((m) => m.id));
     const groupMap = new Map(allGroups.map((g) => [g.id, g]));
     const mNumMap = new Map(allMemberships.map((m) => [m.id, m.membershipNumber]));
+
+    const byIdGlobal = new Map<string, SlotRecipientLookup>();
+    const byGroupSlotNumber = new Map<string, Map<number, SlotRecipientLookup>>();
+
+    for (const m of allMemberships) {
+      const custs = mcMap.get(m.id) ?? [];
+      const lookup: SlotRecipientLookup = {
+        id: m.id,
+        membershipNumber: m.membershipNumber,
+        status: m.status,
+        isJoint: custs.length === 2,
+        customers: custs,
+      };
+      byIdGlobal.set(m.id, lookup);
+      let gSlots = byGroupSlotNumber.get(m.chitGroupId);
+      if (!gSlots) {
+        gSlots = new Map();
+        byGroupSlotNumber.set(m.chitGroupId, gSlots);
+      }
+      gSlots.set(m.membershipNumber, lookup);
+    }
 
     const filtered = allAuctions.filter((a) => {
       const g = groupMap.get(a.chitGroupId);
@@ -2643,6 +2848,11 @@ router.get('/auctions', async (req: AuthRequest, res) => {
           a,
           groupMap.get(a.chitGroupId)!,
           a.winningMembershipId ? (mNumMap.get(a.winningMembershipId) ?? null) : null,
+          buildAuctionRecipientSummary(
+            a,
+            byIdGlobal,
+            byGroupSlotNumber.get(a.chitGroupId) ?? new Map(),
+          ),
         ),
       ),
     });
@@ -2698,6 +2908,202 @@ router.put('/auctions/:id/schedule', async (req: AuthRequest, res) => {
     res.json({ auction: updated });
   } catch (error) {
     handleDbError(res, error, 'Unable to update auction schedule.');
+  }
+});
+
+router.patch('/auctions/:id/recipient', async (req: AuthRequest, res) => {
+  try {
+    const auctionId = String(req.params['id'] ?? '');
+    if (!isValidUuid(auctionId)) {
+      res.status(400).json({ error: 'Invalid auction reference.' });
+      return;
+    }
+
+    const body = req.body as { membershipId?: string | null };
+    const rawMembershipId =
+      body.membershipId === null || body.membershipId === undefined
+        ? null
+        : String(body.membershipId).trim() || null;
+
+    if (rawMembershipId !== null && !isValidUuid(rawMembershipId)) {
+      res.status(400).json({ error: 'Invalid membership slot selection.' });
+      return;
+    }
+
+    const outcome = await db.transaction(async (tx) => {
+      const aRows = await tx.execute(
+        sql`SELECT * FROM auctions WHERE id = ${auctionId} FOR UPDATE`,
+      );
+      const aRow = aRows.rows[0] as
+        | {
+            id: string;
+            chit_group_id: string;
+            month_number: number;
+            status: string;
+            winning_membership_id: string | null;
+          }
+        | undefined;
+      if (!aRow) {
+        throw new Error('NOT_FOUND:Monthly schedule entry not found.');
+      }
+
+      const [group] = await tx
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.id, aRow.chit_group_id))
+        .limit(1);
+      if (!group) {
+        throw new Error('NOT_FOUND:Chit group not found.');
+      }
+
+      if (rawMembershipId === null) {
+        if (aRow.status === 'Finalized') {
+          throw new Error(
+            'VALIDATION:Select an enrolled slot to reassign a finalized payout recipient.',
+          );
+        }
+        const [updatedAuction] = await tx
+          .update(auctions)
+          .set({
+            winningMembershipId: null,
+            winningCustomersSnapshot: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(auctions.id, auctionId))
+          .returning();
+
+        return {
+          updatedAuction,
+          groupName: group.name,
+          membershipNumber: aRow.month_number,
+          winnerSnapshot: null as string | null,
+          mode: 'reset' as const,
+          auditSummary: `Reset "${group.name}" Month ${aRow.month_number} payout recipient to auto-aligned Slot #${aRow.month_number}.`,
+          message: `Month ${aRow.month_number} payout recipient reset to auto-aligned Slot #${String(aRow.month_number).padStart(2, '0')}.`,
+        };
+      }
+
+      const [targetMembership] = await tx
+        .select()
+        .from(memberships)
+        .where(
+          and(eq(memberships.id, rawMembershipId), eq(memberships.chitGroupId, group.id)),
+        )
+        .limit(1);
+
+      if (!targetMembership) {
+        throw new Error('VALIDATION:Selected slot does not belong to this chit group.');
+      }
+      if (targetMembership.status === 'Withdrawn') {
+        throw new Error('VALIDATION:A withdrawn slot cannot be assigned as payout recipient.');
+      }
+
+      const duplicateFinalized = await tx
+        .select({ monthNumber: auctions.monthNumber })
+        .from(auctions)
+        .where(
+          and(
+            eq(auctions.chitGroupId, group.id),
+            eq(auctions.status, 'Finalized'),
+            eq(auctions.winningMembershipId, targetMembership.id),
+            ne(auctions.id, auctionId),
+          ),
+        )
+        .limit(1);
+
+      if (duplicateFinalized[0]) {
+        throw new Error(
+          `CONFLICT:Slot #${String(targetMembership.membershipNumber).padStart(2, '0')} already receives the finalized payout in Month ${duplicateFinalized[0].monthNumber}. Reassign Month ${duplicateFinalized[0].monthNumber} first or pick another slot.`,
+        );
+      }
+
+      const winnerLinks = await tx
+        .select({
+          customerId: customers.id,
+          fullName: customers.fullName,
+        })
+        .from(membershipCustomers)
+        .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+        .where(eq(membershipCustomers.membershipId, targetMembership.id))
+        .orderBy(asc(membershipCustomers.slotPosition));
+
+      if (winnerLinks.length === 0) {
+        throw new Error(
+          'VALIDATION:Selected slot has no enrolled members yet. Enroll a member into that slot first.',
+        );
+      }
+
+      const winnerSnapshot = winnerLinks.map((w) => w.fullName).join(' & ');
+
+      // If this month is Scheduled and the Owner picked the auto-aligned matching slot number,
+      // clear override so it remains cleanly auto-aligned, OR store explicit override if another slot
+      const shouldResetToAuto =
+        aRow.status === 'Scheduled' && targetMembership.membershipNumber === aRow.month_number;
+
+      const [updatedAuction] = await tx
+        .update(auctions)
+        .set({
+          winningMembershipId: shouldResetToAuto ? null : targetMembership.id,
+          winningCustomersSnapshot: shouldResetToAuto ? null : winnerSnapshot,
+          updatedAt: new Date(),
+        })
+        .where(eq(auctions.id, auctionId))
+        .returning();
+
+      // Keep existing winner disbursement records synced when reassigning a Finalized month
+      if (aRow.status === 'Finalized' && aRow.winning_membership_id !== targetMembership.id) {
+        const nextPaidToCustomerId =
+          winnerLinks.length === 1 ? winnerLinks[0].customerId : null;
+        await tx
+          .update(payoutRecords)
+          .set({
+            membershipId: targetMembership.id,
+            paidToCustomerId: nextPaidToCustomerId,
+            updatedAt: new Date(),
+          })
+          .where(eq(payoutRecords.auctionId, auctionId));
+      }
+
+      return {
+        updatedAuction,
+        groupName: group.name,
+        membershipNumber: targetMembership.membershipNumber,
+        winnerSnapshot,
+        mode: 'assigned' as const,
+        auditSummary: `Reassigned "${group.name}" Month ${aRow.month_number} (${aRow.status}) payout recipient to Slot #${targetMembership.membershipNumber} (${winnerSnapshot}).`,
+        message: `Month ${aRow.month_number} payout recipient set to Slot #${String(targetMembership.membershipNumber).padStart(2, '0')} · ${winnerSnapshot}.`,
+      };
+    });
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'REASSIGN_AUCTION_RECIPIENT',
+      entityType: 'auction',
+      entityId: outcome.updatedAuction.id,
+      summary: outcome.auditSummary,
+    });
+
+    res.json({
+      ok: true,
+      message: outcome.message,
+      auction: outcome.updatedAuction,
+    });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to update payout recipient.');
   }
 });
 

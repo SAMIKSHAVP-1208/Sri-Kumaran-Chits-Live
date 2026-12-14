@@ -18,6 +18,7 @@ import { FinalizeAuctionModal } from '../../components/FinalizeAuctionModal';
 import { Modal } from '../../components/Modal';
 import { PaymentRecordModal } from '../../components/PaymentRecordModal';
 import { PayoutRecordModal } from '../../components/PayoutRecordModal';
+import { ReassignRecipientModal } from '../../components/ReassignRecipientModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../../services/api';
 import type {
@@ -152,6 +153,7 @@ export function ChitGroupDetailPage() {
   // Finalize auction modal
   const [finalizeAuction, setFinalizeAuction] = useState<AuctionItem | null>(null);
   const [finalizeProofFile, setFinalizeProofFile] = useState<File | null>(null);
+  const [reassignAuction, setReassignAuction] = useState<AuctionItem | null>(null);
   const quickProofAuctionRef = useRef<AuctionItem | null>(null);
   const quickProofInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -245,30 +247,48 @@ export function ChitGroupDetailPage() {
     }
   };
 
-  const openEnrollModal = () => {
+  const openEnrollModal = (preferredSlot?: number) => {
     if (!detail) return;
     const total = detail.chitGroup.totalSlots;
     const byNum = new Map(detail.memberships.map((m) => [m.membershipNumber, m]));
 
-    let firstEmpty: number | null = null;
-    let firstShareable: number | null = null;
-    for (let n = 1; n <= total; n++) {
-      const existing = byNum.get(n);
-      if (!existing && firstEmpty === null) firstEmpty = n;
-      if (existing && existing.status !== 'Withdrawn' && existing.customers.length < 2 && firstShareable === null) {
-        firstShareable = n;
-      }
-    }
+    const preferredExisting =
+      typeof preferredSlot === 'number' && preferredSlot >= 1 && preferredSlot <= total
+        ? byNum.get(preferredSlot)
+        : undefined;
 
-    if (firstEmpty !== null) {
+    if (typeof preferredSlot === 'number' && preferredSlot >= 1 && preferredSlot <= total && !preferredExisting) {
       setIsJointEnroll(false);
-      setSelectedSlotNumber(firstEmpty);
-    } else if (firstShareable !== null) {
+      setSelectedSlotNumber(preferredSlot);
+    } else if (
+      typeof preferredSlot === 'number' &&
+      preferredExisting &&
+      preferredExisting.status !== 'Withdrawn' &&
+      preferredExisting.customers.length < 2
+    ) {
       setIsJointEnroll(true);
-      setSelectedSlotNumber(firstShareable);
+      setSelectedSlotNumber(preferredSlot);
     } else {
-      setIsJointEnroll(false);
-      setSelectedSlotNumber(1);
+      let firstEmpty: number | null = null;
+      let firstShareable: number | null = null;
+      for (let n = 1; n <= total; n++) {
+        const existing = byNum.get(n);
+        if (!existing && firstEmpty === null) firstEmpty = n;
+        if (existing && existing.status !== 'Withdrawn' && existing.customers.length < 2 && firstShareable === null) {
+          firstShareable = n;
+        }
+      }
+
+      if (firstEmpty !== null) {
+        setIsJointEnroll(false);
+        setSelectedSlotNumber(firstEmpty);
+      } else if (firstShareable !== null) {
+        setIsJointEnroll(true);
+        setSelectedSlotNumber(firstShareable);
+      } else {
+        setIsJointEnroll(false);
+        setSelectedSlotNumber(1);
+      }
     }
 
     setPrimaryCustomerId('');
@@ -634,7 +654,7 @@ export function ChitGroupDetailPage() {
           )}
           <button
             type="button"
-            onClick={openEnrollModal}
+            onClick={() => openEnrollModal()}
             disabled={!canEnroll}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap cursor-pointer"
           >
@@ -834,7 +854,7 @@ export function ChitGroupDetailPage() {
             </div>
             <button
               type="button"
-              onClick={openEnrollModal}
+              onClick={() => openEnrollModal()}
               disabled={!canEnroll}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50 cursor-pointer"
             >
@@ -1085,14 +1105,107 @@ export function ChitGroupDetailPage() {
                       {formatDate(a.actualAuctionDate || a.scheduledDate)}
                     </td>
                     <td className="py-3 px-3 text-slate-800 whitespace-nowrap">
-                      {a.status === 'Finalized' ? (
-                        <span>
-                          {formatMembershipLabel(a.winningMembershipNumber ?? 0)} ·{' '}
-                          {a.winningCustomersSnapshot}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
+                      {(() => {
+                        const fallbackSlot = !a.winningMembershipId
+                          ? slotsByNumber.get(a.monthNumber)
+                          : undefined;
+                        const rec =
+                          a.recipientSummary ??
+                          (a.winningMembershipId
+                            ? {
+                                slotNumber: a.winningMembershipNumber ?? a.monthNumber,
+                                membershipId: a.winningMembershipId,
+                                names: a.winningCustomersSnapshot ?? null,
+                                isJoint: false,
+                                isWithdrawn: false,
+                                isReassigned:
+                                  (a.winningMembershipNumber ?? a.monthNumber) !== a.monthNumber,
+                              }
+                            : fallbackSlot &&
+                                fallbackSlot.status !== 'Withdrawn' &&
+                                fallbackSlot.customers.length > 0
+                              ? {
+                                  slotNumber: fallbackSlot.membershipNumber,
+                                  membershipId: fallbackSlot.id,
+                                  names: fallbackSlot.customers.map((c) => c.fullName).join(' & '),
+                                  isJoint: fallbackSlot.isJoint,
+                                  isWithdrawn: false,
+                                  isReassigned: false,
+                                }
+                              : {
+                                  slotNumber: a.monthNumber,
+                                  membershipId: null,
+                                  names: null,
+                                  isJoint: false,
+                                  isWithdrawn: Boolean(
+                                    fallbackSlot && fallbackSlot.status === 'Withdrawn',
+                                  ),
+                                  isReassigned: false,
+                                });
+
+                        const hasAnyActiveSlot = slotList.some(
+                          (m) => m.status !== 'Withdrawn' && m.customers.length > 0,
+                        );
+
+                        return (
+                          <div className="flex items-center justify-between gap-2">
+                            {rec.names ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-medium text-slate-500">
+                                  {formatMembershipLabel(rec.slotNumber)}
+                                </span>
+                                <span className="text-slate-400">·</span>
+                                <span className="font-medium text-slate-900">
+                                  {rec.names}
+                                  {rec.isJoint && (
+                                    <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                                      Joint 50/50
+                                    </span>
+                                  )}
+                                  {rec.isReassigned && (
+                                    <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                      Reassigned
+                                    </span>
+                                  )}
+                                  {rec.isWithdrawn && (
+                                    <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-red-50 text-red-700 border border-red-200">
+                                      Withdrawn
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <span className="text-slate-400">
+                                  Unassigned ({formatMembershipLabel(a.monthNumber)})
+                                </span>
+                                {g.status !== 'Closed' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEnrollModal(a.monthNumber)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    Assign
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            {hasAnyActiveSlot && (
+                              <button
+                                type="button"
+                                onClick={() => setReassignAuction(a)}
+                                title="Edit / reassign payout recipient"
+                                aria-label={`Edit Month ${a.monthNumber} payout recipient`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 rounded cursor-pointer shrink-0"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-3 text-right tabular-money text-slate-700 whitespace-nowrap">
                       <div>
@@ -1904,6 +2017,17 @@ export function ChitGroupDetailPage() {
         auction={finalizeAuction}
         eligibleMemberships={eligibleWinners}
         initialProofFile={finalizeProofFile}
+      />
+
+      <ReassignRecipientModal
+        open={Boolean(reassignAuction)}
+        onClose={() => setReassignAuction(null)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadDetail();
+        }}
+        auction={reassignAuction}
+        memberships={slotList}
       />
 
       {collections && (

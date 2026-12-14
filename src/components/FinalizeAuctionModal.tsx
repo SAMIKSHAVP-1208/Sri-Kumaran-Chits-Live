@@ -135,7 +135,16 @@ export function FinalizeAuctionModal({
 
   useEffect(() => {
     if (!open || !auction) return;
-    setWinningMembershipId(eligibleMemberships[0]?.id ?? '');
+    const preferredFromOverride =
+      auction.winningMembershipId &&
+      eligibleMemberships.some((m) => m.id === auction.winningMembershipId)
+        ? auction.winningMembershipId
+        : null;
+    const preferredFromSlot =
+      eligibleMemberships.find((m) => m.membershipNumber === auction.monthNumber)?.id ?? null;
+    setWinningMembershipId(
+      preferredFromOverride ?? preferredFromSlot ?? eligibleMemberships[0]?.id ?? '',
+    );
     setActualAuctionDate(auction.scheduledDate || todayISO());
     setWinningBidAmount('');
     setRemarks(auction.remarks || '');

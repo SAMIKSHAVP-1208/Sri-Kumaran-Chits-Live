@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Calendar, FileUp } from 'lucide-react';
+import { Calendar, FileUp, Pencil } from 'lucide-react';
 import { FinalizeAuctionModal } from '../../components/FinalizeAuctionModal';
 import { Modal } from '../../components/Modal';
+import { ReassignRecipientModal } from '../../components/ReassignRecipientModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiGet, apiPut } from '../../services/api';
 import type { AuctionItem, ChitGroupItem, MembershipItem } from '../../types';
@@ -25,6 +26,8 @@ export function AdminAuctionsPage() {
   const [finalizeTarget, setFinalizeTarget] = useState<AuctionItem | null>(null);
   const [finalizeProofFile, setFinalizeProofFile] = useState<File | null>(null);
   const [eligibleMembers, setEligibleMembers] = useState<MembershipItem[]>([]);
+  const [reassignTarget, setReassignTarget] = useState<AuctionItem | null>(null);
+  const [reassignMemberships, setReassignMemberships] = useState<MembershipItem[]>([]);
 
   const quickUploadAuctionRef = useRef<AuctionItem | null>(null);
   const quickFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -86,6 +89,19 @@ export function AdminAuctionsPage() {
       setFinalizeTarget(auction);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load eligible members.');
+    }
+  };
+
+  const openReassignRecipient = async (auction: AuctionItem) => {
+    setError(null);
+    try {
+      const detail = await apiGet<{ memberships: MembershipItem[] }>(
+        `/api/admin/chit-groups/${auction.chitGroupId}`,
+      );
+      setReassignMemberships(detail.memberships);
+      setReassignTarget(auction);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load slot members.');
     }
   };
 
@@ -249,9 +265,76 @@ export function AdminAuctionsPage() {
                         {formatDate(a.actualAuctionDate || a.scheduledDate)}
                       </td>
                       <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
-                        {a.status === 'Finalized'
-                          ? `${formatMembershipLabel(a.winningMembershipNumber ?? 0)} · ${a.winningCustomersSnapshot ?? ''}`
-                          : '—'}
+                        {(() => {
+                          const rec = a.recipientSummary;
+                          if (rec?.names) {
+                            return (
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex flex-wrap items-center gap-1.5">
+                                  <span className="text-xs text-slate-500">
+                                    {formatMembershipLabel(rec.slotNumber)}
+                                  </span>
+                                  <span className="text-slate-400">·</span>
+                                  <span className="font-medium text-slate-900">{rec.names}</span>
+                                  {rec.isJoint && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                                      Joint 50/50
+                                    </span>
+                                  )}
+                                  {rec.isReassigned && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                      Reassigned
+                                    </span>
+                                  )}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void openReassignRecipient(a)}
+                                  title="Edit / reassign payout recipient"
+                                  aria-label={`Edit Month ${a.monthNumber} payout recipient`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 rounded cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                              </div>
+                            );
+                          }
+                          if (a.status === 'Finalized') {
+                            return (
+                              <div className="flex items-center justify-between gap-2">
+                                <span>
+                                  {formatMembershipLabel(a.winningMembershipNumber ?? 0)} ·{' '}
+                                  {a.winningCustomersSnapshot ?? ''}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => void openReassignRecipient(a)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 rounded cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  Edit
+                                </button>
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-400">
+                                Unassigned ({formatMembershipLabel(a.monthNumber)})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void openReassignRecipient(a)}
+                                title="Assign / reassign payout recipient"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:text-blue-700 hover:bg-slate-100 rounded cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 px-4 text-right tabular-money text-slate-600 whitespace-nowrap">
                         {formatINR(a.preview.interestAmount)}
@@ -399,6 +482,17 @@ export function AdminAuctionsPage() {
         auction={finalizeTarget}
         eligibleMemberships={eligibleMembers}
         initialProofFile={finalizeProofFile}
+      />
+
+      <ReassignRecipientModal
+        open={Boolean(reassignTarget)}
+        onClose={() => setReassignTarget(null)}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadAuctions();
+        }}
+        auction={reassignTarget}
+        memberships={reassignMemberships}
       />
     </div>
   );
