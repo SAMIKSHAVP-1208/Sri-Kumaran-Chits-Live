@@ -48,14 +48,31 @@ export function CustomerAuctionsPage() {
   const filtered =
     groupFilter === 'all' ? auctions : auctions.filter((a) => a.chitGroupName === groupFilter);
 
+  const hasAuctionRows = filtered.some((a) => a.chitType !== 'fixed');
+  const hasFixedRows = filtered.some((a) => a.chitType === 'fixed');
+  const isPureAuction = filtered.length > 0 && hasAuctionRows && !hasFixedRows;
+  const isMixed = filtered.length > 0 && hasAuctionRows && hasFixedRows;
+
+  const headingTitle = isPureAuction
+    ? 'Auction & Payout History'
+    : 'Monthly Schedule & Payouts';
+  const headingSubtitle = isPureAuction
+    ? 'Monthly auction and payout schedule for chit groups you participate in.'
+    : isMixed
+      ? 'Monthly contribution, auction, and payout schedule for chit groups you participate in.'
+      : 'Monthly contribution and payout schedule for chit groups you participate in.';
+  const recipientColumnLabel = isPureAuction
+    ? 'Recipient / Winning Slot'
+    : isMixed
+      ? 'Payout Recipient / Winning Slot'
+      : 'Payout Recipient / Slot';
+
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Monthly Schedule &amp; Payouts</h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Monthly contribution and payout schedule for chit groups you participate in.
-          </p>
+          <h2 className="text-sm font-semibold text-slate-900">{headingTitle}</h2>
+          <p className="text-xs text-slate-500 mt-0.5">{headingSubtitle}</p>
         </div>
         {groupNames.length > 1 && (
           <select
@@ -86,7 +103,7 @@ export function CustomerAuctionsPage() {
                 <th className="py-3 px-6">Chit Name</th>
                 <th className="py-3 px-4">Month</th>
                 <th className="py-3 px-4">Date</th>
-                <th className="py-3 px-4">Payout Recipient / Slot</th>
+                <th className="py-3 px-4">{recipientColumnLabel}</th>
                 <th className="py-3 px-4 text-right">Discount</th>
                 <th className="py-3 px-4 text-right">Monthly Pay</th>
                 <th className="py-3 px-4 text-right">Payout Amount</th>
@@ -99,12 +116,16 @@ export function CustomerAuctionsPage() {
                 return (
                 <tr key={a.id} className={a.isMyWin ? 'bg-blue-50/40' : undefined}>
                   <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
-                    {a.chitGroupName}
-                    {isFixed && (
-                      <span className="ml-2 text-xs font-normal text-slate-500 border border-slate-200 rounded px-1.5 py-0.5">
-                        Fixed
-                      </span>
-                    )}
+                    <span>{a.chitGroupName}</span>
+                    <span
+                      className={`ml-2 inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded border ${
+                        isFixed
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-blue-50 text-blue-700 border-blue-200'
+                      }`}
+                    >
+                      {isFixed ? 'Fixed' : 'Auction'}
+                    </span>
                   </td>
                   <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                     Month {a.monthNumber}

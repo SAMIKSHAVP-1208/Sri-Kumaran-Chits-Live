@@ -9,7 +9,7 @@ import {
   signUpWithEmail,
 } from '../lib/firebase';
 import { apiGet, apiPost, publicGet } from '../services/api';
-import type { BusinessSettings, UserProfile } from '../types';
+import type { BusinessSettings, RequestedSlotType, UserProfile } from '../types';
 import { DEFAULT_LOGO_PATH } from '../utils/formatters';
 
 export interface AuthSyncOutcome {
@@ -47,6 +47,8 @@ interface AuthContextValue {
       fullName?: string;
       phone?: string;
       registrationNote?: string;
+      requestedChitGroupId?: string | null;
+      requestedSlotType?: RequestedSlotType | null;
     },
   ) => Promise<AuthSyncOutcome | null>;
   signInWithEmailPortal: (
@@ -60,16 +62,22 @@ interface AuthContextValue {
     fullName: string;
     phone: string;
     registrationNote?: string;
+    requestedChitGroupId?: string | null;
+    requestedSlotType?: RequestedSlotType | null;
   }) => Promise<AuthSyncOutcome | null>;
   completeCurrentUserSignUp: (details: {
     fullName: string;
     phone: string;
     registrationNote?: string;
+    requestedChitGroupId?: string | null;
+    requestedSlotType?: RequestedSlotType | null;
   }) => Promise<UserProfile | null>;
   submitPendingDetails: (details: {
     fullName: string;
     phone: string;
     registrationNote: string;
+    requestedChitGroupId?: string | null;
+    requestedSlotType?: RequestedSlotType | null;
   }) => Promise<UserProfile | null>;
   refreshProfile: () => Promise<void>;
   refreshSettings: () => Promise<void>;
@@ -182,6 +190,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         fullName?: string;
         phone?: string;
         registrationNote?: string;
+        requestedChitGroupId?: string | null;
+        requestedSlotType?: RequestedSlotType | null;
       },
     ): Promise<AuthSyncOutcome | null> => {
       setAuthError(null);
@@ -193,6 +203,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fullName: details?.fullName,
           phone: details?.phone,
           registrationNote: details?.registrationNote,
+          requestedChitGroupId: details?.requestedChitGroupId,
+          requestedSlotType: details?.requestedSlotType,
         });
         setProfile(data.profile);
         return {
@@ -288,6 +300,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       fullName: string;
       phone: string;
       registrationNote?: string;
+      requestedChitGroupId?: string | null;
+      requestedSlotType?: RequestedSlotType | null;
     }): Promise<AuthSyncOutcome | null> => {
       setAuthError(null);
       const cleanEmail = details.email.trim().toLowerCase();
@@ -299,6 +313,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           fullName: details.fullName.trim(),
           phone: details.phone.trim(),
           registrationNote: details.registrationNote?.trim() ?? '',
+          requestedChitGroupId: details.requestedChitGroupId ?? null,
+          requestedSlotType: details.requestedSlotType ?? null,
         });
         setProfile(data.profile);
         return { profile: data.profile, needsSignUp: false };
@@ -328,7 +344,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const completeCurrentUserSignUp = useCallback(
-    async (details: { fullName: string; phone: string; registrationNote?: string }) => {
+    async (details: {
+      fullName: string;
+      phone: string;
+      registrationNote?: string;
+      requestedChitGroupId?: string | null;
+      requestedSlotType?: RequestedSlotType | null;
+    }) => {
       setAuthError(null);
       const data = await apiPost<SyncResponse>('/api/auth/sync', {
         portal: 'customer',
@@ -336,6 +358,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         fullName: details.fullName.trim(),
         phone: details.phone.trim(),
         registrationNote: details.registrationNote?.trim() ?? '',
+        requestedChitGroupId: details.requestedChitGroupId ?? null,
+        requestedSlotType: details.requestedSlotType ?? null,
       });
       setProfile(data.profile);
       return data.profile;
@@ -344,7 +368,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const submitPendingDetails = useCallback(
-    async (details: { fullName: string; phone: string; registrationNote: string }) => {
+    async (details: {
+      fullName: string;
+      phone: string;
+      registrationNote: string;
+      requestedChitGroupId?: string | null;
+      requestedSlotType?: RequestedSlotType | null;
+    }) => {
       setAuthError(null);
       const data = await apiPost<{ profile: UserProfile }>('/api/auth/sync', {
         portal: 'customer',

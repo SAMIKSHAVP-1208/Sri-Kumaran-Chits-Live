@@ -38,6 +38,17 @@ export function formatDate(isoDate: string | null | undefined): string {
   });
 }
 
+export function formatMonthYear(isoDate: string | null | undefined): string {
+  if (!isoDate) return '—';
+  const raw = isoDate.length === 10 ? `${isoDate}T00:00:00` : isoDate;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  return d.toLocaleDateString('en-IN', {
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export function formatDateTime(isoDate: string | null | undefined): string {
   if (!isoDate) return '—';
   const d = new Date(isoDate);

@@ -1,5 +1,6 @@
 import { relations, sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   check,
   index,
@@ -62,6 +63,13 @@ export const profiles = pgTable(
     role: text('role').notNull().default('customer'), // 'owner' | 'admin' | 'customer'
     status: text('status').notNull().default('pending'), // 'active' | 'pending' | 'suspended'
     customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
+    requestedChitGroupId: uuid('requested_chit_group_id').references(
+      (): AnyPgColumn => chitGroups.id,
+      {
+        onDelete: 'set null',
+      },
+    ),
+    requestedSlotType: text('requested_slot_type'), // 'full' | 'joint' | null
     registrationNote: text('registration_note').notNull().default(''),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -71,6 +79,10 @@ export const profiles = pgTable(
     index('profiles_customer_idx').on(table.customerId),
     check('profiles_role_check', sql`${table.role} IN ('owner', 'admin', 'customer')`),
     check('profiles_status_check', sql`${table.status} IN ('active', 'pending', 'suspended')`),
+    check(
+      'profiles_requested_slot_type_check',
+      sql`${table.requestedSlotType} IS NULL OR ${table.requestedSlotType} IN ('full', 'joint')`,
+    ),
   ],
 );
 

@@ -1638,6 +1638,8 @@ router.get('/pending-logins', async (_req: AuthRequest, res) => {
         email: profiles.email,
         fullName: profiles.fullName,
         phone: profiles.phone,
+        requestedChitGroupId: profiles.requestedChitGroupId,
+        requestedSlotType: profiles.requestedSlotType,
         registrationNote: profiles.registrationNote,
         status: profiles.status,
         createdAt: profiles.createdAt,
@@ -1646,8 +1648,41 @@ router.get('/pending-logins', async (_req: AuthRequest, res) => {
       .where(and(eq(profiles.role, 'customer'), inArray(profiles.status, ['pending', 'suspended'])))
       .orderBy(desc(profiles.createdAt));
 
+    const groupIds = [
+      ...new Set(rows.map((r) => r.requestedChitGroupId).filter((id): id is string => Boolean(id))),
+    ];
+    const groupRows = groupIds.length
+      ? await db
+          .select({
+            id: chitGroups.id,
+            name: chitGroups.name,
+            chitType: chitGroups.chitType,
+          })
+          .from(chitGroups)
+          .where(inArray(chitGroups.id, groupIds))
+      : [];
+    const groupMap = new Map(groupRows.map((g) => [g.id, g]));
+
     res.json({
-      pendingLogins: rows.map((r) => ({ ...r, createdAt: r.createdAt.toISOString() })),
+      pendingLogins: rows.map((r) => {
+        const g = r.requestedChitGroupId ? groupMap.get(r.requestedChitGroupId) : undefined;
+        return {
+          id: r.id,
+          email: r.email,
+          fullName: r.fullName,
+          phone: r.phone,
+          requestedChitGroupId: r.requestedChitGroupId ?? null,
+          requestedChitGroupName: g?.name ?? null,
+          requestedChitGroupType: g ? (g.chitType === 'fixed' ? 'fixed' : 'auction') : null,
+          requestedSlotType:
+            r.requestedSlotType === 'full' || r.requestedSlotType === 'joint'
+              ? r.requestedSlotType
+              : null,
+          registrationNote: r.registrationNote,
+          status: r.status,
+          createdAt: r.createdAt.toISOString(),
+        };
+      }),
     });
   } catch (error) {
     handleDbError(res, error, 'Unable to load pending customer logins.');
@@ -1664,6 +1699,28 @@ router.post('/pending-logins/:profileId/approve', async (req: AuthRequest, res) 
     const body = req.body as Record<string, unknown>;
     const createNew = Boolean(body.createNewCustomer);
     let customerId = body.customerId ? String(body.customerId) : null;
+
+    const enrollGroupId =
+      typeof body.enrollChitGroupId === 'string' && body.enrollChitGroupId.trim()
+        ? body.enrollChitGroupId.trim()
+        : null;
+    if (enrollGroupId && !isValidUuid(enrollGroupId)) {
+      res.status(400).json({ error: 'Selected chit group for enrollment is invalid.' });
+      return;
+    }
+    const enrollIsJoint = Boolean(body.enrollIsJoint);
+    const rawEnrollSlot = body.enrollSlotNumber;
+    const hasExplicitEnrollSlot =
+      rawEnrollSlot !== undefined && rawEnrollSlot !== null && String(rawEnrollSlot).trim() !== '';
+    const requestedEnrollSlot = hasExplicitEnrollSlot ? Number(rawEnrollSlot) : null;
+    if (
+      enrollGroupId &&
+      hasExplicitEnrollSlot &&
+      (!Number.isInteger(requestedEnrollSlot) || (requestedEnrollSlot ?? 0) < 1)
+    ) {
+      res.status(400).json({ error: 'Please select a valid slot number for enrollment.' });
+      return;
+    }
 
     const [targetProfile] = await db
       .select()
@@ -1708,7 +1765,150 @@ router.post('/pending-logins/:profileId/approve', async (req: AuthRequest, res) 
         if (!cust) {
           throw new Error('VALIDATION:Selected customer profile was not found.');
         }
+        if (!cust.isActive) {
+          throw new Error(`VALIDATION:"${cust.fullName}" is inactive. Reactivate their profile before approving.`);
+        }
         linkedName = cust.fullName;
+      }
+
+      let enrolledSummary: {
+        groupName: string;
+        slotNumber: number;
+        membershipId: string;
+        joinedExisting: boolean;
+      } | null = null;
+
+      if (enrollGroupId && customerId) {
+        const groupRows = await tx.execute(
+          sql`SELECT id, name, total_slots FROM chit_groups WHERE id = ${enrollGroupId} FOR UPDATE`,
+        );
+        const groupRow = groupRows.rows[0] as
+          | { id: string; name: string; total_slots: number }
+          | undefined;
+        if (!groupRow) {
+          throw new Error('VALIDATION:Selected chit group was not found.');
+        }
+        if (requestedEnrollSlot !== null && requestedEnrollSlot > groupRow.total_slots) {
+          throw new Error(
+            `VALIDATION:Slot number must be between 1 and ${groupRow.total_slots} for "${groupRow.name}".`,
+          );
+        }
+
+        const existingMemberships = await tx
+          .select({
+            id: memberships.id,
+            membershipNumber: memberships.membershipNumber,
+            status: memberships.status,
+          })
+          .from(memberships)
+          .where(eq(memberships.chitGroupId, enrollGroupId));
+
+        const bySlotNumber = new Map(existingMemberships.map((m) => [m.membershipNumber, m]));
+
+        let chosenSlotNumber = requestedEnrollSlot;
+        if (chosenSlotNumber === null) {
+          if (enrollIsJoint) {
+            // Prefer joining an existing half-filled slot first, then fall back to an open slot
+            for (const m of existingMemberships) {
+              if (m.status === 'Withdrawn') continue;
+              const links = await tx
+                .select({ id: membershipCustomers.id, customerId: membershipCustomers.customerId })
+                .from(membershipCustomers)
+                .where(eq(membershipCustomers.membershipId, m.id));
+              if (links.length === 1 && links[0].customerId !== customerId) {
+                chosenSlotNumber = m.membershipNumber;
+                break;
+              }
+            }
+          }
+          if (chosenSlotNumber === null) {
+            for (let n = 1; n <= groupRow.total_slots; n++) {
+              if (!bySlotNumber.has(n)) {
+                chosenSlotNumber = n;
+                break;
+              }
+            }
+          }
+          if (chosenSlotNumber === null) {
+            throw new Error(
+              `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
+            );
+          }
+        }
+
+        const existingSlot = bySlotNumber.get(chosenSlotNumber);
+        if (existingSlot) {
+          if (existingSlot.status === 'Withdrawn') {
+            throw new Error(
+              `CONFLICT:Slot #${chosenSlotNumber} belongs to a withdrawn membership. Choose another slot number.`,
+            );
+          }
+          const existingLinks = await tx
+            .select()
+            .from(membershipCustomers)
+            .where(eq(membershipCustomers.membershipId, existingSlot.id));
+          if (existingLinks.length >= MAX_CUSTOMERS_PER_SLOT) {
+            throw new Error(
+              `CONFLICT:Slot #${chosenSlotNumber} in "${groupRow.name}" already has 2 joint members.`,
+            );
+          }
+          if (!enrollIsJoint) {
+            throw new Error(
+              `CONFLICT:Slot #${chosenSlotNumber} in "${groupRow.name}" is already occupied. Choose Joint (50/50) or pick an open slot.`,
+            );
+          }
+          if (existingLinks.some((l) => l.customerId === customerId)) {
+            throw new Error(
+              `CONFLICT:"${linkedName}" is already assigned to Slot #${chosenSlotNumber} in "${groupRow.name}".`,
+            );
+          }
+          const takenPositions = new Set(existingLinks.map((l) => l.slotPosition));
+          const nextPosition = takenPositions.has(1) ? 2 : 1;
+          await tx.insert(membershipCustomers).values({
+            membershipId: existingSlot.id,
+            customerId,
+            slotPosition: nextPosition,
+            isPrimary: existingLinks.length === 0,
+          });
+          await syncAuctionWinnerSnapshotsForMembership(tx, existingSlot.id);
+          enrolledSummary = {
+            groupName: groupRow.name,
+            slotNumber: chosenSlotNumber,
+            membershipId: existingSlot.id,
+            joinedExisting: true,
+          };
+        } else {
+          const occupiedSlots = existingMemberships.filter((m) => m.status !== 'Withdrawn').length;
+          if (occupiedSlots >= groupRow.total_slots) {
+            throw new Error(
+              `CONFLICT:All ${groupRow.total_slots} membership slots in "${groupRow.name}" are already filled.`,
+            );
+          }
+          const [membership] = await tx
+            .insert(memberships)
+            .values({
+              chitGroupId: enrollGroupId,
+              membershipNumber: chosenSlotNumber,
+              joiningDate: todayISO(),
+              status: 'Active',
+              notes: enrollIsJoint ? 'Joint (50/50) slot created during portal approval' : '',
+            })
+            .returning();
+
+          await tx.insert(membershipCustomers).values({
+            membershipId: membership.id,
+            customerId,
+            slotPosition: 1,
+            isPrimary: true,
+          });
+
+          enrolledSummary = {
+            groupName: groupRow.name,
+            slotNumber: chosenSlotNumber,
+            membershipId: membership.id,
+            joinedExisting: false,
+          };
+        }
       }
 
       const [updated] = await tx
@@ -1722,7 +1922,7 @@ router.post('/pending-logins/:profileId/approve', async (req: AuthRequest, res) 
         .where(eq(profiles.id, profileId))
         .returning();
 
-      return { updated, linkedName };
+      return { updated, linkedName, enrolledSummary };
     });
 
     await recordAuditLog({
@@ -1730,14 +1930,22 @@ router.post('/pending-logins/:profileId/approve', async (req: AuthRequest, res) 
       action: 'APPROVE_CUSTOMER_LOGIN',
       entityType: 'profile',
       entityId: result.updated.id,
-      summary: `Approved customer login ${targetProfile.email} and linked to "${result.linkedName}".`,
+      summary: result.enrolledSummary
+        ? `Approved customer login ${targetProfile.email}, linked to "${result.linkedName}", and enrolled into "${result.enrolledSummary.groupName}" Slot #${result.enrolledSummary.slotNumber}.`
+        : `Approved customer login ${targetProfile.email} and linked to "${result.linkedName}".`,
     });
 
-    res.json({ profile: result.updated });
+    res.json({ profile: result.updated, enrolled: result.enrolledSummary });
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith('VALIDATION:')) {
-      res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
-      return;
+    if (error instanceof Error) {
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
     }
     handleDbError(res, error, 'Unable to approve customer login.');
   }

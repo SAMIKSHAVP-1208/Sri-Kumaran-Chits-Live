@@ -47,6 +47,22 @@ export interface BusinessSettings {
   defaultOwnerCommission: string;
 }
 
+export type RequestedSlotType = 'full' | 'joint';
+
+export interface PublicChitGroupItem {
+  id: string;
+  name: string;
+  chitType: ChitType;
+  chitTypeLabel: 'Fixed' | 'Auction';
+  chitAmount: string;
+  durationMonths: number;
+  totalSlots: number;
+  filledSlots: number;
+  openSlots: number;
+  startDate: string;
+  status: ChitStatus;
+}
+
 export interface UserProfile {
   id: string;
   uid: string;
@@ -56,6 +72,8 @@ export interface UserProfile {
   role: UserRole;
   status: ProfileStatus;
   customerId: string | null;
+  requestedChitGroupId?: string | null;
+  requestedSlotType?: RequestedSlotType | null;
   registrationNote: string;
   customerName?: string | null;
 }
@@ -298,6 +316,10 @@ export interface PendingLoginItem {
   fullName: string;
   phone: string;
   registrationNote: string;
+  requestedChitGroupId: string | null;
+  requestedChitGroupName: string | null;
+  requestedChitGroupType: ChitType | null;
+  requestedSlotType: RequestedSlotType | null;
   status: ProfileStatus;
   createdAt: string;
 }

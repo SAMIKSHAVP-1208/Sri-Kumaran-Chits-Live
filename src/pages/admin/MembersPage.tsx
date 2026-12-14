@@ -5,7 +5,12 @@ import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { Modal } from '../../components/Modal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { ApiError, apiDelete, apiGet, apiPost, apiPut } from '../../services/api';
-import type { CustomerSummary, MembershipItem, PendingLoginItem } from '../../types';
+import type {
+  ChitGroupItem,
+  CustomerSummary,
+  MembershipItem,
+  PendingLoginItem,
+} from '../../types';
 import {
   formatDate,
   formatINR,
@@ -45,6 +50,7 @@ export function MembersPage() {
   const viewTab = searchParams.get('tab') === 'approvals' ? 'approvals' : 'directory';
 
   const [customers, setCustomers] = useState<CustomerSummary[]>([]);
+  const [chitGroups, setChitGroups] = useState<ChitGroupItem[]>([]);
   const [pendingLogins, setPendingLogins] = useState<PendingLoginItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -79,6 +85,11 @@ export function MembersPage() {
   const [linkCustomerId, setLinkCustomerId] = useState('');
   const [approveName, setApproveName] = useState('');
   const [approvePhone, setApprovePhone] = useState('');
+  const [enrollGroupId, setEnrollGroupId] = useState('');
+  const [enrollIsJoint, setEnrollIsJoint] = useState(false);
+  const [enrollSlotNumber, setEnrollSlotNumber] = useState('');
+  const [enrollGroupSlots, setEnrollGroupSlots] = useState<MembershipItem[]>([]);
+  const [enrollSlotsLoading, setEnrollSlotsLoading] = useState(false);
   const [approveSaving, setApproveSaving] = useState(false);
   const [approveError, setApproveError] = useState<string | null>(null);
 
@@ -86,14 +97,16 @@ export function MembersPage() {
     setLoading(true);
     setError(null);
     try {
-      const [cRes, pRes] = await Promise.all([
+      const [cRes, pRes, gRes] = await Promise.all([
         apiGet<{ customers: CustomerSummary[] }>(
           `/api/admin/customers?status=${statusFilter}&search=${encodeURIComponent(search.trim())}`,
         ),
         apiGet<{ pendingLogins: PendingLoginItem[] }>('/api/admin/pending-logins'),
+        apiGet<{ chitGroups: ChitGroupItem[] }>('/api/admin/chit-groups?includeArchived=false'),
       ]);
       setCustomers(cRes.customers);
       setPendingLogins(pRes.pendingLogins);
+      setChitGroups(gRes.chitGroups);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load members.');
     } finally {
@@ -213,6 +226,71 @@ export function MembersPage() {
     }
   };
 
+  useEffect(() => {
+    if (!approvingLogin || !enrollGroupId) {
+      setEnrollGroupSlots([]);
+      setEnrollSlotNumber('');
+      return;
+    }
+    let active = true;
+    setEnrollSlotsLoading(true);
+    apiGet<{ memberships: MembershipItem[] }>(`/api/admin/chit-groups/${enrollGroupId}`)
+      .then((res) => {
+        if (!active) return;
+        setEnrollGroupSlots(res.memberships ?? []);
+      })
+      .catch(() => {
+        if (active) setEnrollGroupSlots([]);
+      })
+      .finally(() => {
+        if (active) setEnrollSlotsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [approvingLogin, enrollGroupId]);
+
+  const selectedEnrollGroup = chitGroups.find((g) => g.id === enrollGroupId) ?? null;
+
+  const eligibleEnrollSlots = (() => {
+    if (!selectedEnrollGroup) return [] as Array<{ slotNumber: number; label: string; isHalfFilled: boolean }>;
+    const bySlot = new Map(enrollGroupSlots.map((m) => [m.membershipNumber, m]));
+    const list: Array<{ slotNumber: number; label: string; isHalfFilled: boolean }> = [];
+    for (let n = 1; n <= selectedEnrollGroup.totalSlots; n++) {
+      const existing = bySlot.get(n);
+      const slotLabel = formatMembershipLabel(n);
+      if (!existing) {
+        list.push({ slotNumber: n, label: `${slotLabel} — Open`, isHalfFilled: false });
+      } else if (
+        enrollIsJoint &&
+        existing.status !== 'Withdrawn' &&
+        existing.customers.length === 1
+      ) {
+        list.push({
+          slotNumber: n,
+          label: `${slotLabel} — Joint 50/50 with ${existing.customers[0]?.fullName ?? 'Member'} (1/2 filled)`,
+          isHalfFilled: true,
+        });
+      }
+    }
+    return list;
+  })();
+
+  useEffect(() => {
+    if (!enrollGroupId || enrollSlotsLoading) return;
+    if (eligibleEnrollSlots.length === 0) {
+      setEnrollSlotNumber('');
+      return;
+    }
+    const stillValid = eligibleEnrollSlots.some((s) => String(s.slotNumber) === enrollSlotNumber);
+    if (!stillValid) {
+      const preferred =
+        (enrollIsJoint ? eligibleEnrollSlots.find((s) => s.isHalfFilled) : null) ??
+        eligibleEnrollSlots[0];
+      setEnrollSlotNumber(preferred ? String(preferred.slotNumber) : '');
+    }
+  }, [enrollGroupId, enrollIsJoint, enrollSlotsLoading, eligibleEnrollSlots, enrollSlotNumber]);
+
   const openApproveModal = (item: PendingLoginItem) => {
     setApprovingLogin(item);
     setApproveError(null);
@@ -233,6 +311,9 @@ export function MembersPage() {
     }
     setApproveName(item.fullName);
     setApprovePhone(item.phone);
+    setEnrollGroupId(item.requestedChitGroupId ?? '');
+    setEnrollIsJoint(item.requestedSlotType === 'joint');
+    setEnrollSlotNumber('');
   };
 
   const handleApproveSubmit = async (e: FormEvent) => {
@@ -241,13 +322,22 @@ export function MembersPage() {
     setApproveSaving(true);
     setApproveError(null);
     try {
-      await apiPost(`/api/admin/pending-logins/${approvingLogin.id}/approve`, {
+      const res = await apiPost<{
+        enrolled?: { groupName: string; slotNumber: number } | null;
+      }>(`/api/admin/pending-logins/${approvingLogin.id}/approve`, {
         createNewCustomer: approveMode === 'create',
         customerId: approveMode === 'link' ? linkCustomerId : undefined,
         fullName: approveName.trim(),
         phone: approvePhone.trim(),
+        enrollChitGroupId: enrollGroupId || undefined,
+        enrollIsJoint: enrollGroupId ? enrollIsJoint : undefined,
+        enrollSlotNumber: enrollGroupId && enrollSlotNumber ? Number(enrollSlotNumber) : undefined,
       });
-      setSuccess(`Approved customer login for ${approvingLogin.email}.`);
+      setSuccess(
+        res.enrolled
+          ? `Approved ${approvingLogin.email} and enrolled into "${res.enrolled.groupName}" (${formatMembershipLabel(res.enrolled.slotNumber)}).`
+          : `Approved customer login for ${approvingLogin.email}.`,
+      );
       setApprovingLogin(null);
       await loadData();
     } catch (err) {
@@ -470,14 +560,27 @@ export function MembersPage() {
                   <tr className="border-b border-slate-200 text-left text-xs font-medium text-slate-500">
                     <th className="py-3 px-6">Name & Email</th>
                     <th className="py-3 px-4">Phone</th>
-                    <th className="py-3 px-4">Reference Note</th>
+                    <th className="py-3 px-4">Requested Chit / Note</th>
                     <th className="py-3 px-4">Requested</th>
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-6 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {pendingLogins.map((item) => (
+                  {pendingLogins.map((item) => {
+                    const slotLabel =
+                      item.requestedSlotType === 'joint'
+                        ? 'Joint (50/50) Slot'
+                        : item.requestedSlotType === 'full'
+                          ? 'Full Slot'
+                          : null;
+                    const typeLabel =
+                      item.requestedChitGroupType === 'fixed'
+                        ? 'Fixed'
+                        : item.requestedChitGroupType === 'auction'
+                          ? 'Auction'
+                          : null;
+                    return (
                     <tr key={item.id} className="hover:bg-slate-50/70">
                       <td className="py-3.5 px-6 whitespace-nowrap">
                         <p className="font-medium text-slate-900">{item.fullName || '—'}</p>
@@ -486,8 +589,24 @@ export function MembersPage() {
                       <td className="py-3.5 px-4 tabular-nums text-slate-700 whitespace-nowrap">
                         {item.phone || '—'}
                       </td>
-                      <td className="py-3.5 px-4 text-slate-600 max-w-xs truncate">
-                        {item.registrationNote || '—'}
+                      <td className="py-3.5 px-4 text-slate-600 max-w-sm">
+                        {item.requestedChitGroupName ? (
+                          <span className="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-md bg-blue-50 text-blue-800 border border-blue-200">
+                            Requested: {item.requestedChitGroupName} (
+                            {[typeLabel, slotLabel].filter(Boolean).join(' • ') || 'Full Slot'})
+                          </span>
+                        ) : slotLabel ? (
+                          <span className="inline-flex items-center px-2 py-0.5 text-xs font-medium rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                            Requested: Owner to assign ({slotLabel})
+                          </span>
+                        ) : null}
+                        {item.registrationNote ? (
+                          <p className="text-xs text-slate-500 mt-1 truncate">
+                            {item.registrationNote}
+                          </p>
+                        ) : !item.requestedChitGroupName && !slotLabel ? (
+                          '—'
+                        ) : null}
                       </td>
                       <td className="py-3.5 px-4 text-slate-600 whitespace-nowrap">
                         {formatDate(item.createdAt)}
@@ -516,7 +635,8 @@ export function MembersPage() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -796,7 +916,7 @@ export function MembersPage() {
         onClose={() => setApprovingLogin(null)}
         title="Approve Customer Portal Login"
         subtitle={approvingLogin ? approvingLogin.email : ''}
-        maxWidth="md"
+        maxWidth="lg"
       >
         <form onSubmit={handleApproveSubmit} className="space-y-4">
           {approveError && (
@@ -805,6 +925,22 @@ export function MembersPage() {
               message={approveError}
               onDismiss={() => setApproveError(null)}
             />
+          )}
+
+          {approvingLogin && (approvingLogin.requestedChitGroupName || approvingLogin.requestedSlotType) && (
+            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+              <span className="font-semibold">Customer Request: </span>
+              {approvingLogin.requestedChitGroupName
+                ? `${approvingLogin.requestedChitGroupName} (${
+                    approvingLogin.requestedChitGroupType === 'fixed' ? 'Fixed' : 'Auction'
+                  } • ${approvingLogin.requestedSlotType === 'joint' ? 'Joint 50/50 Slot' : 'Full Slot'})`
+                : `Let Owner assign (${
+                    approvingLogin.requestedSlotType === 'joint' ? 'Joint 50/50 Slot' : 'Full Slot'
+                  })`}
+              {approvingLogin.registrationNote && (
+                <p className="text-blue-800 mt-1">Note: {approvingLogin.registrationNote}</p>
+              )}
+            </div>
           )}
 
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
@@ -875,6 +1011,84 @@ export function MembersPage() {
             </div>
           )}
 
+          <div className="p-4 rounded-lg border border-slate-200 bg-slate-50/70 space-y-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-800 mb-1">
+                Enroll into Chit Group (Optional)
+              </label>
+              <select
+                value={enrollGroupId}
+                onChange={(e) => {
+                  setEnrollGroupId(e.target.value);
+                  setEnrollSlotNumber('');
+                }}
+                className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+              >
+                <option value="">Approve portal access only (enroll later)</option>
+                {chitGroups
+                  .filter(
+                    (g) =>
+                      ['Upcoming', 'Registration Open', 'Active'].includes(g.status) ||
+                      g.id === approvingLogin?.requestedChitGroupId,
+                  )
+                  .map((g) => {
+                    const open = Math.max(0, g.totalSlots - g.filledSlots);
+                    return (
+                      <option key={g.id} value={g.id}>
+                        {g.name} [{g.chitType === 'fixed' ? 'Fixed' : 'Auction'}] — {open} of{' '}
+                        {g.totalSlots} slots open
+                      </option>
+                    );
+                  })}
+              </select>
+            </div>
+
+            {enrollGroupId && (
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Slot Share Type
+                  </label>
+                  <select
+                    value={enrollIsJoint ? 'joint' : 'full'}
+                    onChange={(e) => setEnrollIsJoint(e.target.value === 'joint')}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="full">Full Slot (100%)</option>
+                    <option value="joint">Joint / Shared (50/50)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Slot Number
+                  </label>
+                  {enrollSlotsLoading ? (
+                    <div className="px-3 py-2 text-xs text-slate-500 border border-slate-200 rounded-lg bg-white">
+                      Checking slots...
+                    </div>
+                  ) : eligibleEnrollSlots.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-amber-700 border border-amber-200 rounded-lg bg-amber-50">
+                      No open slots for this option.
+                    </div>
+                  ) : (
+                    <select
+                      value={enrollSlotNumber}
+                      onChange={(e) => setEnrollSlotNumber(e.target.value)}
+                      required
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      {eligibleEnrollSlots.map((s) => (
+                        <option key={s.slotNumber} value={String(s.slotNumber)}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
             <button
               type="button"
@@ -885,10 +1099,17 @@ export function MembersPage() {
             </button>
             <button
               type="submit"
-              disabled={approveSaving}
+              disabled={
+                approveSaving ||
+                (Boolean(enrollGroupId) && !enrollSlotsLoading && eligibleEnrollSlots.length === 0)
+              }
               className="px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-60 cursor-pointer"
             >
-              {approveSaving ? 'Approving...' : 'Approve & Link Account'}
+              {approveSaving
+                ? 'Approving...'
+                : enrollGroupId
+                  ? 'Approve & Enroll Customer'
+                  : 'Approve & Link Account'}
             </button>
           </div>
         </form>

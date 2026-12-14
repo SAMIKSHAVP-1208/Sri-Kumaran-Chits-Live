@@ -2,11 +2,12 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Eye, EyeOff, LogIn, UserPlus } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
+import { ChitGroupRequestSelector } from '../../components/ChitGroupRequestSelector';
 import { FullPageLoader } from '../../components/FullPageLoader';
 import { NoticeBanner } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
 import { sendAppPasswordReset } from '../../lib/firebase';
-import type { UserProfile } from '../../types';
+import type { RequestedSlotType, UserProfile } from '../../types';
 
 type AuthTab = 'login' | 'signup';
 
@@ -35,6 +36,8 @@ export function CustomerLoginPage() {
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [selectedSlotType, setSelectedSlotType] = useState<RequestedSlotType>('full');
   const [registrationNote, setRegistrationNote] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
@@ -195,6 +198,8 @@ export function CustomerLoginPage() {
         fullName: fullName.trim(),
         phone: phone.trim(),
         registrationNote: registrationNote.trim(),
+        requestedChitGroupId: selectedGroupId,
+        requestedSlotType: selectedSlotType,
       });
       routeSyncedProfile(synced);
     } catch (err) {
@@ -240,6 +245,8 @@ export function CustomerLoginPage() {
         fullName: fullName.trim(),
         phone: phone.trim(),
         registrationNote: registrationNote.trim(),
+        requestedChitGroupId: selectedGroupId,
+        requestedSlotType: selectedSlotType,
       });
       if (!outcome) return;
       if (outcome.switchToLoginWithEmail) {
@@ -274,6 +281,8 @@ export function CustomerLoginPage() {
         fullName: fullName.trim(),
         phone: phone.trim(),
         registrationNote: registrationNote.trim(),
+        requestedChitGroupId: selectedGroupId,
+        requestedSlotType: selectedSlotType,
       });
       if (!outcome) return;
       routeSyncedProfile(outcome.profile);
@@ -312,7 +321,9 @@ export function CustomerLoginPage() {
 
       {/* Right auth card */}
       <section className="lg:col-span-7 flex items-center justify-center px-6 py-10 sm:px-12 bg-[#F4F6F9]">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-8 sm:p-10">
+        <div
+          className={`w-full ${tab === 'signup' ? 'max-w-lg' : 'max-w-md'} bg-white border border-slate-200 rounded-xl p-8 sm:p-10 transition-all`}
+        >
           {/* Clear Log In vs. Sign Up Tabs */}
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg" role="tablist">
             <button
@@ -497,15 +508,22 @@ export function CustomerLoginPage() {
                     className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
                   />
                 </div>
+                <ChitGroupRequestSelector
+                  selectedGroupId={selectedGroupId}
+                  onSelectGroup={setSelectedGroupId}
+                  selectedSlotType={selectedSlotType}
+                  onSelectSlotType={setSelectedSlotType}
+                />
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Chit Group / Reference Note (Optional)
+                    Reference Note (Optional)
                   </label>
                   <input
                     type="text"
                     value={registrationNote}
                     onChange={(e) => setRegistrationNote(e.target.value)}
-                    placeholder="e.g., 2 Lakhs Chit Group"
+                    placeholder="e.g., Joint with family member or preferred slot"
                     className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
                   />
                 </div>
@@ -589,15 +607,22 @@ export function CustomerLoginPage() {
                       </button>
                     </div>
                   </div>
+                  <ChitGroupRequestSelector
+                    selectedGroupId={selectedGroupId}
+                    onSelectGroup={setSelectedGroupId}
+                    selectedSlotType={selectedSlotType}
+                    onSelectSlotType={setSelectedSlotType}
+                  />
+
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Chit Group / Reference Note (Optional)
+                      Reference Note (Optional)
                     </label>
                     <input
                       type="text"
                       value={registrationNote}
                       onChange={(e) => setRegistrationNote(e.target.value)}
-                      placeholder="e.g., 2 Lakhs Chit Group, joint with spouse"
+                      placeholder="e.g., Joint with spouse or preferred slot"
                       className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
                     />
                   </div>

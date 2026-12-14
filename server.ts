@@ -2,12 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   adminInvitations,
+  chitGroups,
   customers,
   membershipCustomers,
+  memberships,
   profiles,
   uploadedFiles,
 } from './src/db/schema.ts';
@@ -81,6 +83,68 @@ async function startServer() {
     }
   });
 
+  // Public read-only active chit groups summary for Customer Sign Up (zero PII)
+  app.get('/api/public/chit-groups', async (_req, res) => {
+    try {
+      const groups = await db
+        .select({
+          id: chitGroups.id,
+          name: chitGroups.name,
+          chitType: chitGroups.chitType,
+          chitAmount: chitGroups.chitAmount,
+          durationMonths: chitGroups.durationMonths,
+          totalSlots: chitGroups.totalSlots,
+          startDate: chitGroups.startDate,
+          status: chitGroups.status,
+        })
+        .from(chitGroups)
+        .where(
+          and(
+            eq(chitGroups.isArchived, false),
+            inArray(chitGroups.status, ['Upcoming', 'Registration Open', 'Active']),
+          ),
+        )
+        .orderBy(asc(chitGroups.startDate), asc(chitGroups.name));
+
+      const groupIds = groups.map((g) => g.id);
+      const occupiedRows = groupIds.length
+        ? await db
+            .select({ chitGroupId: memberships.chitGroupId })
+            .from(memberships)
+            .where(
+              and(inArray(memberships.chitGroupId, groupIds), ne(memberships.status, 'Withdrawn')),
+            )
+        : [];
+
+      const filledMap = new Map<string, number>();
+      for (const row of occupiedRows) {
+        filledMap.set(row.chitGroupId, (filledMap.get(row.chitGroupId) ?? 0) + 1);
+      }
+
+      res.json({
+        chitGroups: groups.map((g) => {
+          const chitType = g.chitType === 'fixed' ? 'fixed' : 'auction';
+          const filledSlots = filledMap.get(g.id) ?? 0;
+          return {
+            id: g.id,
+            name: g.name,
+            chitType,
+            chitTypeLabel: chitType === 'fixed' ? 'Fixed' : 'Auction',
+            chitAmount: g.chitAmount,
+            durationMonths: g.durationMonths,
+            totalSlots: g.totalSlots,
+            filledSlots,
+            openSlots: Math.max(0, g.totalSlots - filledSlots),
+            startDate: g.startDate,
+            status: g.status,
+          };
+        }),
+      });
+    } catch (error) {
+      handleDbError(res, error, 'Unable to load available chit groups.');
+    }
+  });
+
   // Check whether an email already has an authentication account (used to guide unregistered email logins to Sign Up)
   app.post('/api/auth/check-email', async (req, res) => {
     try {
@@ -129,6 +193,8 @@ async function startServer() {
         fullName?: string;
         phone?: string;
         registrationNote?: string;
+        requestedChitGroupId?: string | null;
+        requestedSlotType?: string | null;
       };
 
       const intent = body.intent === 'login' ? 'login' : 'signup';
@@ -136,6 +202,36 @@ async function startServer() {
       const tokenPhone = String(req.user!.phone_number ?? '').trim();
       const phone = String(body.phone ?? '').trim() || tokenPhone;
       const registrationNote = String(body.registrationNote ?? '').trim();
+
+      const hasGroupField = body.requestedChitGroupId !== undefined;
+      const rawGroupId =
+        typeof body.requestedChitGroupId === 'string' ? body.requestedChitGroupId.trim() : '';
+      let validatedGroupId: string | null = null;
+      if (rawGroupId) {
+        if (!isValidUuid(rawGroupId)) {
+          res.status(400).json({ error: 'Selected chit group is invalid.' });
+          return;
+        }
+        const [groupExists] = await db
+          .select({ id: chitGroups.id })
+          .from(chitGroups)
+          .where(and(eq(chitGroups.id, rawGroupId), eq(chitGroups.isArchived, false)))
+          .limit(1);
+        if (!groupExists) {
+          res.status(400).json({ error: 'Selected chit group was not found.' });
+          return;
+        }
+        validatedGroupId = groupExists.id;
+      }
+
+      const hasSlotTypeField = body.requestedSlotType !== undefined;
+      let validatedSlotType: 'full' | 'joint' | null = null;
+      if (body.requestedSlotType === 'full' || body.requestedSlotType === 'joint') {
+        validatedSlotType = body.requestedSlotType;
+      } else if (body.requestedSlotType !== undefined && body.requestedSlotType !== null && body.requestedSlotType !== '') {
+        res.status(400).json({ error: 'Slot type must be Full Slot or Joint (50/50) Slot.' });
+        return;
+      }
 
       const result = await db.transaction(async (tx) => {
         const existingRows = await tx
@@ -157,6 +253,8 @@ async function startServer() {
             if (body.fullName && body.fullName.trim()) updateFields.fullName = body.fullName.trim();
             if (body.phone !== undefined) updateFields.phone = phone;
             if (body.registrationNote !== undefined) updateFields.registrationNote = registrationNote;
+            if (hasGroupField) updateFields.requestedChitGroupId = validatedGroupId;
+            if (hasSlotTypeField) updateFields.requestedSlotType = validatedSlotType;
 
             if (!existing.customerId) {
               const matched = await findMatchingActiveCustomer(tx, email, effectivePhone);
@@ -253,6 +351,8 @@ async function startServer() {
             role,
             status,
             customerId,
+            requestedChitGroupId: role === 'customer' ? validatedGroupId : null,
+            requestedSlotType: role === 'customer' ? validatedSlotType : null,
             registrationNote,
           })
           .onConflictDoUpdate({

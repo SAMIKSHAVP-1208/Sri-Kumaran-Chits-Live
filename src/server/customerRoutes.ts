@@ -466,7 +466,7 @@ router.get('/auctions', async (req: AuthRequest, res) => {
         resultLabel:
           a.status === 'Finalized'
             ? isMyWin
-              ? `Payout to your slot (Slot #${String(winNum ?? 0).padStart(2, '0')})`
+              ? `${chitType === 'fixed' ? 'Payout to your slot' : 'Won by your slot'} (Slot #${String(winNum ?? 0).padStart(2, '0')})`
               : `Slot #${String(winNum ?? 0).padStart(2, '0')}`
             : 'Scheduled',
         ...preview,

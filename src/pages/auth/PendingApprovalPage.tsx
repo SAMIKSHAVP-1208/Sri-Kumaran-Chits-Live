@@ -2,13 +2,21 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Clock, LogOut, RefreshCw } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo';
+import { ChitGroupRequestSelector } from '../../components/ChitGroupRequestSelector';
 import { NoticeBanner } from '../../components/UiStates';
 import { useAuth } from '../../contexts/AuthContext';
+import type { RequestedSlotType } from '../../types';
 
 export function PendingApprovalPage() {
   const { profile, settings, submitPendingDetails, refreshProfile, signOutUser } = useAuth();
   const [fullName, setFullName] = useState(profile?.fullName ?? '');
   const [phone, setPhone] = useState(profile?.phone ?? '');
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(
+    profile?.requestedChitGroupId ?? null,
+  );
+  const [selectedSlotType, setSelectedSlotType] = useState<RequestedSlotType>(
+    profile?.requestedSlotType === 'joint' ? 'joint' : 'full',
+  );
   const [note, setNote] = useState(profile?.registrationNote ?? '');
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -34,6 +42,8 @@ export function PendingApprovalPage() {
         fullName: fullName.trim(),
         phone: phone.trim(),
         registrationNote: note.trim(),
+        requestedChitGroupId: selectedGroupId,
+        requestedSlotType: selectedSlotType,
       });
       if (updated?.status === 'active' && updated.customerId) {
         navigate('/customer', { replace: true });
@@ -118,6 +128,12 @@ export function PendingApprovalPage() {
                 className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg focus:border-blue-700"
               />
             </div>
+            <ChitGroupRequestSelector
+              selectedGroupId={selectedGroupId}
+              onSelectGroup={setSelectedGroupId}
+              selectedSlotType={selectedSlotType}
+              onSelectSlotType={setSelectedSlotType}
+            />
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Reference Note (Optional)

@@ -14,6 +14,7 @@ import {
 interface CustomerDashboardSlot {
   id: string;
   chitGroupName: string;
+  chitType?: 'auction' | 'fixed';
   chitAmount: string;
   durationMonths: number;
   totalSlots: number;
@@ -45,6 +46,7 @@ interface CustomerDashboardData {
     key: string;
     id: string;
     chitGroupName: string;
+    chitType?: 'auction' | 'fixed';
     membershipNumber: number;
     isJoint: boolean;
     monthNumber: number;
@@ -96,11 +98,19 @@ export function CustomerDashboardPage() {
     return <NoticeBanner tone="error" message={error ?? 'Unable to load dashboard.'} />;
   }
 
+  const hasAuctionGroups =
+    data.mySlots.some((s) => s.chitType !== 'fixed') ||
+    data.upcomingAuctions.some((a) => a.chitType !== 'fixed');
+  const hasFixedGroups =
+    data.mySlots.some((s) => s.chitType === 'fixed') ||
+    data.upcomingAuctions.some((a) => a.chitType === 'fixed');
+  const isPureAuction = hasAuctionGroups && !hasFixedGroups;
+
   const shareHint = data.summary.hasJointMembership ? '50% share on joint slots' : undefined;
   const cards = [
     { label: 'Active Chits', value: String(data.summary.activeChits), link: '/customer/chits' },
     {
-      label: 'Upcoming Schedule',
+      label: isPureAuction ? 'Upcoming Auctions' : 'Upcoming Schedule',
       value: String(data.summary.upcomingAuctions),
       link: '/customer/auctions',
     },
@@ -184,10 +194,23 @@ export function CustomerDashboardPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.mySlots.map((slot) => (
+                {data.mySlots.map((slot) => {
+                  const isFixed = slot.chitType === 'fixed';
+                  return (
                   <tr key={slot.id}>
                     <td className="py-3.5 px-6 whitespace-nowrap">
-                      <p className="font-medium text-slate-900">{slot.chitGroupName}</p>
+                      <div className="flex items-center gap-2">
+                        <p className="font-medium text-slate-900">{slot.chitGroupName}</p>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded border ${
+                            isFixed
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-blue-50 text-blue-700 border-blue-200'
+                          }`}
+                        >
+                          {isFixed ? 'Fixed' : 'Auction'}
+                        </span>
+                      </div>
                       <p className="text-xs text-slate-500 mt-0.5 tabular-money">
                         {formatINR(slot.chitAmount)} · {slot.totalSlots} slots
                       </p>
@@ -251,7 +274,8 @@ export function CustomerDashboardPage() {
                       {slot.membershipStatus}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -260,7 +284,13 @@ export function CustomerDashboardPage() {
 
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">Monthly Schedule</h2>
+          <h2 className="text-sm font-semibold text-slate-900">
+            {isPureAuction
+              ? 'Upcoming Auctions'
+              : hasAuctionGroups
+                ? 'Monthly Schedule & Auctions'
+                : 'Monthly Schedule'}
+          </h2>
           <Link
             to="/customer/auctions"
             className="text-xs font-medium text-blue-700 hover:text-blue-800"
@@ -281,17 +311,28 @@ export function CustomerDashboardPage() {
                   <th className="py-3 px-6">Chit Name</th>
                   <th className="py-3 px-4">Slot #</th>
                   <th className="py-3 px-4">Month</th>
-                  <th className="py-3 px-4">Payout Date</th>
+                  <th className="py-3 px-4">{isPureAuction ? 'Auction Date' : 'Payout Date'}</th>
                   <th className="py-3 px-4">Due Date</th>
                   <th className="py-3 px-4 text-right">Est. Monthly Share</th>
                   <th className="py-3 px-6 text-right">Est. Payout Share</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.upcomingAuctions.map((a) => (
+                {data.upcomingAuctions.map((a) => {
+                  const isFixed = a.chitType === 'fixed';
+                  return (
                   <tr key={a.key}>
                     <td className="py-3 px-6 font-medium text-slate-900 whitespace-nowrap">
-                      {a.chitGroupName}
+                      <span>{a.chitGroupName}</span>
+                      <span
+                        className={`ml-2 inline-flex items-center px-1.5 py-0.5 text-[11px] font-medium rounded border ${
+                          isFixed
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-blue-50 text-blue-700 border-blue-200'
+                        }`}
+                      >
+                        {isFixed ? 'Fixed' : 'Auction'}
+                      </span>
                     </td>
                     <td className="py-3 px-4 tabular-nums whitespace-nowrap">
                       <span className="inline-flex items-center gap-1.5 text-slate-700">
@@ -329,7 +370,8 @@ export function CustomerDashboardPage() {
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
