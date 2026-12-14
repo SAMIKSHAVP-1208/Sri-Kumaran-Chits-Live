@@ -142,11 +142,6 @@ export function AdminLoginPage() {
               <p className="text-sm text-gold-400 tracking-wide">{settings.tagline}</p>
             </div>
           </div>
-
-          <p className="text-sm text-slate-300 leading-relaxed mt-10 max-w-sm">
-            Central administration for chit groups, individual and joint memberships, monthly
-            auction calculations, manual collection records, and winner payouts.
-          </p>
         </div>
 
         <div className="pt-10 mt-10 border-t border-white/10 text-xs text-slate-400">

@@ -299,11 +299,6 @@ export function CustomerLoginPage() {
               <p className="text-sm text-gold-400 tracking-wide">{settings.tagline}</p>
             </div>
           </div>
-
-          <p className="text-sm text-slate-300 leading-relaxed mt-10 max-w-sm">
-            Access your chit group schedules, individual or joint 50/50 slot statements, monthly
-            auction outcomes, recorded payments, and payout tracking.
-          </p>
         </div>
 
         <div className="pt-10 mt-10 border-t border-white/10 text-xs text-slate-400">
