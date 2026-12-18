@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Calendar, FileUp, Pencil } from 'lucide-react';
+import { Calendar, FileUp, Pencil, Sparkles } from 'lucide-react';
 import { FinalizeAuctionModal } from '../../components/FinalizeAuctionModal';
 import { Modal } from '../../components/Modal';
 import { ReassignRecipientModal } from '../../components/ReassignRecipientModal';
+import { ScheduleAiImportModal } from '../../components/ScheduleAiImportModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiGet, apiPut } from '../../services/api';
 import type { AuctionItem, ChitGroupItem, MembershipItem } from '../../types';
@@ -28,6 +29,7 @@ export function AdminAuctionsPage() {
   const [eligibleMembers, setEligibleMembers] = useState<MembershipItem[]>([]);
   const [reassignTarget, setReassignTarget] = useState<AuctionItem | null>(null);
   const [reassignMemberships, setReassignMemberships] = useState<MembershipItem[]>([]);
+  const [aiImportOpen, setAiImportOpen] = useState(false);
 
   const quickUploadAuctionRef = useRef<AuctionItem | null>(null);
   const quickFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -160,19 +162,30 @@ export function AdminAuctionsPage() {
       {success && <NoticeBanner tone="success" message={success} onDismiss={() => setSuccess(null)} />}
 
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center gap-3">
-          <select
-            value={selectedGroupId}
-            onChange={(e) => setSelectedGroupId(e.target.value)}
-            className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white min-w-[240px]"
-          >
-            <option value="">All Active Chit Groups</option>
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
-              </option>
-            ))}
-          </select>
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <select
+              value={selectedGroupId}
+              onChange={(e) => setSelectedGroupId(e.target.value)}
+              className="px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white min-w-[240px]"
+            >
+              <option value="">All Active Chit Groups</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setAiImportOpen(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-navy-900 hover:bg-navy-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-amber-300" />
+              Import from Image / PDF (AI)
+            </button>
+          </div>
 
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {(['all', 'Scheduled', 'Finalized'] as const).map((st) => (
@@ -475,6 +488,18 @@ export function AdminAuctionsPage() {
         }}
         auction={reassignTarget}
         memberships={reassignMemberships}
+      />
+
+      <ScheduleAiImportModal
+        open={aiImportOpen}
+        onClose={() => setAiImportOpen(false)}
+        chitGroups={groups}
+        defaultGroupId={selectedGroupId || null}
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadAuctions();
+          void loadGroups();
+        }}
       />
     </div>
   );

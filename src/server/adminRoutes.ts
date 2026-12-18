@@ -31,7 +31,7 @@ import {
 } from '../utils/chitCalculations.ts';
 import { todayISO } from '../utils/formatters.ts';
 import { GEMINI_AUCTION_MODEL, getGeminiClient } from '../lib/gemini.ts';
-import type { ExtractedBidItem } from '../types/index.ts';
+import type { AiImportDocType, AiImportedRow, ExtractedBidItem } from '../types/index.ts';
 import {
   fuzzyMatchParticipantName,
   getMembershipCustomersMap,
@@ -3874,6 +3874,1022 @@ router.post('/auctions/:id/finalize', async (req: AuthRequest, res) => {
       }
     }
     handleDbError(res, error, 'Unable to finalize auction.');
+  }
+});
+
+// ---------- GEMINI AI BULK SCHEDULE / BID SHEET / PAYMENT LIST IMPORT ----------
+router.post(
+  '/schedule-import/parse',
+  (req, res, next) => {
+    proofUpload.single('file')(req, res, (err: unknown) => {
+      if (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to accept uploaded file.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+      next();
+    });
+  },
+  async (req: AuthRequest, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'Please select an image, PDF, or text file to upload.' });
+        return;
+      }
+
+      const rawGroupId = String((req.body as { chitGroupId?: string })?.chitGroupId ?? '').trim();
+      const rawHint = String((req.body as { importHint?: string })?.importHint ?? 'auto').trim();
+      const importHint: 'auto' | AiImportDocType =
+        rawHint === 'schedule' || rawHint === 'bids' || rawHint === 'payments' ? rawHint : 'auto';
+
+      if (rawGroupId && !isValidUuid(rawGroupId)) {
+        res.status(400).json({ error: 'Invalid chit group selection.' });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Gemini AI is not configured on this server. Set the GEMINI_API_KEY environment variable and restart to enable AI document import.',
+        });
+        return;
+      }
+
+      const activeGroups = await db
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.isArchived, false))
+        .orderBy(desc(chitGroups.createdAt));
+
+      let targetGroup = rawGroupId
+        ? activeGroups.find((g) => g.id === rawGroupId) ?? null
+        : null;
+
+      if (rawGroupId && !targetGroup) {
+        res.status(404).json({ error: 'Selected chit group was not found.' });
+        return;
+      }
+
+      const contextGroupIds = targetGroup
+        ? [targetGroup.id]
+        : activeGroups.slice(0, 12).map((g) => g.id);
+
+      const [groupMemberships, finalizedAuctions] = contextGroupIds.length
+        ? await Promise.all([
+            db
+              .select()
+              .from(memberships)
+              .where(
+                and(
+                  inArray(memberships.chitGroupId, contextGroupIds),
+                  sql`${memberships.status} != 'Withdrawn'`,
+                ),
+              )
+              .orderBy(asc(memberships.membershipNumber)),
+            db
+              .select({
+                chitGroupId: auctions.chitGroupId,
+                winningMembershipId: auctions.winningMembershipId,
+              })
+              .from(auctions)
+              .where(
+                and(
+                  inArray(auctions.chitGroupId, contextGroupIds),
+                  eq(auctions.status, 'Finalized'),
+                ),
+              ),
+          ])
+        : [[], []];
+
+      const mcMap = await getMembershipCustomersMap(groupMemberships.map((m) => m.id));
+
+      const buildGroupCandidates = (groupId: string): MatchableSlotCandidate[] => {
+        const wonSet = new Set(
+          finalizedAuctions
+            .filter((a) => a.chitGroupId === groupId && a.winningMembershipId)
+            .map((a) => a.winningMembershipId!),
+        );
+        return groupMemberships
+          .filter((m) => m.chitGroupId === groupId)
+          .map((m) => {
+            const linked = mcMap.get(m.id) ?? [];
+            return {
+              membershipId: m.id,
+              slotNumber: m.membershipNumber,
+              alreadyWon: wonSet.has(m.id),
+              isJoint: linked.length === 2,
+              customers: linked.map((c) => ({
+                customerId: c.customerId,
+                fullName: c.fullName,
+                phone: c.phone,
+              })),
+            };
+          });
+      };
+
+      const groupContextSection = targetGroup
+        ? (() => {
+            const candidates = buildGroupCandidates(targetGroup.id);
+            const rosterLines = candidates
+              .map((c) => {
+                const names = c.customers
+                  .map(
+                    (m) =>
+                      `${m.fullName} (phone ending ${m.phone.replace(/\D/g, '').slice(-4) || 'N/A'})`,
+                  )
+                  .join(' & ');
+                return `Slot #${c.slotNumber}: ${names}${c.alreadyWon ? ' [Already received payout]' : ''}`;
+              })
+              .join('\n');
+            return `Target Chit Group: ${targetGroup.name}
+Chit Type: ${targetGroup.chitType === 'fixed' ? 'Fixed Payment Chit (1.4% formula)' : 'Auction-Based Chit'}
+Total Chit Amount (INR): ${Number(targetGroup.chitAmount)}
+Duration Months: ${targetGroup.durationMonths}
+Total Slots: ${targetGroup.totalSlots}
+
+Enrolled Members Roster:
+${rosterLines || '(No enrolled members yet)'}`;
+          })()
+        : `Available Active Chit Groups:\n${activeGroups
+            .slice(0, 12)
+            .map(
+              (g) =>
+                `- ${g.name} (${g.chitType === 'fixed' ? 'Fixed' : 'Auction'}, ₹${Number(g.chitAmount)}, ${g.durationMonths} months, ${g.totalSlots} slots)`,
+            )
+            .join('\n')}`;
+
+      const instruction = `You extract structured chit fund records from WhatsApp screenshots, photos, PDFs, or text chat exports for Sri Kumaran Chits.
+Rules:
+1. Classify detectedType into one of three categories (unless clearly hinted otherwise):
+   - "bids": An auction bid sheet or WhatsApp auction bidding thread where participants bid discounts or payout amounts for a month.
+   - "schedule": A monthly chit schedule, recipient/winner table, or multi-month payout sheet showing Month #, Slot/Member, Monthly Pay / Payout Amount, and/or Discount.
+   - "payments": A member collection / installment payment list showing which members paid for a month, amount paid, date, and payment method (Cash/UPI/Bank Transfer).
+2. Hint from Owner: "${importHint}". If not "auto", prioritize extracting rows suited for "${importHint}" while still accurately capturing all visible fields.
+3. Convert Indian shorthand or formatted currency into plain numeric INR values (e.g., "25k" -> 25000, "1.8L" -> 180000, "₹17,500" -> 17500).
+4. For each extracted row:
+   - memberName: The person's name (or sender name) as shown in the document. For joint entries like "A & B", include the text cleanly.
+   - slotNumber: Integer slot/ticket number (e.g. 1..20) if present or inferable from the enrolled roster, else 0.
+   - monthNumber: Integer month number (e.g. 1..20) if shown per row or in the sheet header (use defaultMonthNumber too if sheet applies to one month), else 0.
+   - amount: Primary INR amount for the row (payment amount for "payments", bid or take-home payout for "bids", monthly installment or payout amount for "schedule"). Use 0 if absent.
+   - discountOrBid: Discount or auction bid INR amount if visible. If "bids" lists take-home payout close to Total Chit Amount (e.g. 175000 on 200000), set discountOrBid = totalChitAmount - payout when chit amount is known, or set amount = payout and discountOrBid accordingly. Use 0 if not present.
+   - paymentDate: Date in YYYY-MM-DD format if clearly shown, else "".
+   - paymentMethod: One of "Cash", "UPI", "Bank Transfer", "Other" (default "UPI" if digital/unspecified for payments, or "Cash" if clearly cash).
+   - isWinner: true ONLY if the row is explicitly marked as the auction winner, payout recipient, or finalized month recipient (or in a monthly schedule table where each row assigns a recipient to that month).
+   - notes: Brief reference / remarks / UTR if present, else "".
+5. Ignore decorative headers, timestamps-only noise, and blank separator lines. If nothing legible is present, return an empty rows array and explain briefly in summaryNotes.`;
+
+      const contextText = `${groupContextSection}
+
+Extract every valid member/schedule/bid/payment row from the attached file into structured JSON.`;
+
+      const mime = (file.mimetype || '').toLowerCase();
+      const ext = file.originalname.toLowerCase().split('.').pop() ?? '';
+      const isText = mime.startsWith('text/') || ext === 'txt';
+
+      type InteractionInputItem =
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: string; data: string }
+        | { type: 'document'; mime_type: string; data: string };
+
+      const inputItems: InteractionInputItem[] = [];
+      if (isText) {
+        const rawText = file.buffer.toString('utf-8').slice(0, 120_000);
+        inputItems.push({
+          type: 'text',
+          text: `${contextText}\n\n--- UPLOADED TEXT (${file.originalname}) ---\n${rawText}`,
+        });
+      } else if (mime === 'application/pdf' || ext === 'pdf') {
+        inputItems.push({
+          type: 'document',
+          mime_type: 'application/pdf',
+          data: file.buffer.toString('base64'),
+        });
+        inputItems.push({ type: 'text', text: contextText });
+      } else {
+        const resolvedMime =
+          mime && mime !== 'application/octet-stream' && mime.startsWith('image/')
+            ? mime
+            : ext === 'png'
+              ? 'image/png'
+              : ext === 'webp'
+                ? 'image/webp'
+                : 'image/jpeg';
+        inputItems.push({
+          type: 'image',
+          mime_type: resolvedMime,
+          data: file.buffer.toString('base64'),
+        });
+        inputItems.push({ type: 'text', text: contextText });
+      }
+
+      const interaction = await ai.interactions.create({
+        model: GEMINI_AUCTION_MODEL,
+        system_instruction: instruction,
+        input: inputItems,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              detectedType: {
+                type: 'string',
+                enum: ['schedule', 'bids', 'payments'],
+              },
+              detectedGroupName: { type: 'string' },
+              defaultMonthNumber: { type: 'integer' },
+              summaryNotes: { type: 'string' },
+              rows: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    memberName: { type: 'string' },
+                    slotNumber: { type: 'integer' },
+                    monthNumber: { type: 'integer' },
+                    amount: { type: 'number' },
+                    discountOrBid: { type: 'number' },
+                    paymentDate: { type: 'string' },
+                    paymentMethod: {
+                      type: 'string',
+                      enum: ['Cash', 'UPI', 'Bank Transfer', 'Other'],
+                    },
+                    isWinner: { type: 'boolean' },
+                    notes: { type: 'string' },
+                  },
+                  required: ['memberName'],
+                },
+              },
+            },
+            required: ['detectedType', 'rows'],
+          },
+        },
+      });
+
+      const responseText = interaction.output_text?.trim();
+      if (!responseText) {
+        res.status(502).json({
+          error:
+            'Could not extract any data from the uploaded file. Try a clearer image, photo, or PDF.',
+        });
+        return;
+      }
+
+      let parsed: {
+        detectedType?: string;
+        detectedGroupName?: string;
+        defaultMonthNumber?: number;
+        summaryNotes?: string;
+        rows?: Array<{
+          memberName?: string;
+          slotNumber?: number;
+          monthNumber?: number;
+          amount?: number;
+          discountOrBid?: number;
+          paymentDate?: string;
+          paymentMethod?: string;
+          isWinner?: boolean;
+          notes?: string;
+        }>;
+      };
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        res.status(502).json({
+          error: 'The AI response could not be parsed cleanly. Please try uploading the file again.',
+        });
+        return;
+      }
+
+      // Auto-suggest Chit Group when not explicitly selected
+      if (!targetGroup && activeGroups.length > 0) {
+        const hintName = String(parsed.detectedGroupName ?? '').trim().toLowerCase();
+        if (hintName) {
+          targetGroup =
+            activeGroups.find((g) => g.name.toLowerCase() === hintName) ??
+            activeGroups.find(
+              (g) =>
+                g.name.toLowerCase().includes(hintName) ||
+                hintName.includes(g.name.toLowerCase()),
+            ) ??
+            null;
+        }
+        if (!targetGroup && activeGroups.length === 1) {
+          targetGroup = activeGroups[0];
+        }
+      }
+
+      const detectedType: AiImportDocType =
+        importHint !== 'auto'
+          ? importHint
+          : parsed.detectedType === 'bids' ||
+              parsed.detectedType === 'payments' ||
+              parsed.detectedType === 'schedule'
+            ? parsed.detectedType
+            : 'schedule';
+
+      const defaultMonth =
+        Number.isInteger(parsed.defaultMonthNumber) && (parsed.defaultMonthNumber ?? 0) > 0
+          ? Number(parsed.defaultMonthNumber)
+          : null;
+
+      const candidates = targetGroup ? buildGroupCandidates(targetGroup.id) : [];
+
+      const rawRows = Array.isArray(parsed.rows) ? parsed.rows : [];
+      const rows: AiImportedRow[] = rawRows
+        .filter((r) => r && (String(r.memberName ?? '').trim() || Number(r.slotNumber) > 0))
+        .slice(0, 100)
+        .map((r, idx) => {
+          const memberName = String(r.memberName ?? '').trim();
+          const rawSlot =
+            Number.isInteger(r.slotNumber) && (r.slotNumber ?? 0) > 0
+              ? Number(r.slotNumber)
+              : null;
+          const rawMonth =
+            Number.isInteger(r.monthNumber) && (r.monthNumber ?? 0) > 0
+              ? Number(r.monthNumber)
+              : defaultMonth;
+
+          const match = candidates.length
+            ? fuzzyMatchParticipantName(
+                memberName || (rawSlot ? `Slot #${rawSlot}` : ''),
+                candidates,
+                rawSlot,
+              )
+            : {
+                matchedMembershipId: null,
+                matchedSlotNumber: null,
+                matchedMemberName: null,
+                confidence: 'none' as const,
+                score: 0,
+                alreadyWon: false,
+                isJoint: false,
+              };
+
+          const matchedCandidate = match.matchedMembershipId
+            ? candidates.find((c) => c.membershipId === match.matchedMembershipId) ?? null
+            : null;
+
+          let matchedCustomerId: string | null = null;
+          if (matchedCandidate && matchedCandidate.customers.length > 0) {
+            if (matchedCandidate.customers.length === 1 || !memberName) {
+              matchedCustomerId = matchedCandidate.customers[0].customerId;
+            } else {
+              const lowerName = memberName.toLowerCase();
+              const bestCust =
+                matchedCandidate.customers.find(
+                  (c) =>
+                    lowerName.includes(c.fullName.toLowerCase()) ||
+                    c.fullName.toLowerCase().includes(lowerName),
+                ) ?? matchedCandidate.customers[0];
+              matchedCustomerId = bestCust.customerId;
+            }
+          }
+
+          const numAmount = Number(r.amount);
+          const numDiscount = Number(r.discountOrBid);
+          const cleanDate =
+            typeof r.paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(r.paymentDate.trim())
+              ? r.paymentDate.trim()
+              : '';
+          const cleanMethod = ['Cash', 'UPI', 'Bank Transfer', 'Other'].includes(
+            String(r.paymentMethod ?? ''),
+          )
+            ? (String(r.paymentMethod) as AiImportedRow['paymentMethod'])
+            : 'UPI';
+
+          return {
+            id: `ai-row-${idx + 1}`,
+            included: true,
+            memberName:
+              memberName || (rawSlot ? `Slot #${String(rawSlot).padStart(2, '0')}` : 'Member'),
+            slotNumber: match.matchedSlotNumber ?? rawSlot,
+            monthNumber: rawMonth,
+            amount:
+              Number.isFinite(numAmount) && numAmount > 0 ? numAmount.toFixed(2) : '',
+            discountOrBid:
+              Number.isFinite(numDiscount) && numDiscount > 0 ? numDiscount.toFixed(2) : '',
+            paymentDate: cleanDate,
+            paymentMethod: cleanMethod,
+            isWinner: Boolean(r.isWinner),
+            notes: typeof r.notes === 'string' ? r.notes.trim().slice(0, 200) : '',
+            matchedMembershipId: match.matchedMembershipId,
+            matchedCustomerId,
+            matchedMemberName: match.matchedMemberName,
+            matchConfidence: match.confidence,
+          };
+        });
+
+      res.json({
+        detectedType,
+        suggestedGroupId: targetGroup?.id ?? null,
+        summaryNotes:
+          typeof parsed.summaryNotes === 'string' ? parsed.summaryNotes.trim() : '',
+        rows,
+      });
+    } catch (error) {
+      console.error('Failed to analyze file with Gemini AI:', error);
+      const errObj = error as { status?: number; message?: string };
+      const status = errObj?.status;
+      if (status === 401 || status === 403) {
+        res.status(502).json({
+          error:
+            'Gemini API rejected the configured GEMINI_API_KEY. Check the key in Settings > Secrets.',
+        });
+        return;
+      }
+      if (status === 429) {
+        res.status(429).json({
+          error: 'Gemini AI rate limit reached. Wait a moment and try uploading the file again.',
+        });
+        return;
+      }
+      res.status(502).json({
+        error:
+          errObj?.message && errObj.message.length < 220
+            ? errObj.message
+            : 'Unable to analyze the uploaded file right now. Please try a clearer image or PDF.',
+      });
+    }
+  },
+);
+
+router.post('/schedule-import/confirm', async (req: AuthRequest, res) => {
+  try {
+    const body = req.body as {
+      chitGroupId?: string;
+      importType?: AiImportDocType;
+      rows?: AiImportedRow[];
+      sourceFileName?: string;
+    };
+
+    const chitGroupId = String(body.chitGroupId ?? '').trim();
+    if (!isValidUuid(chitGroupId)) {
+      res.status(400).json({ error: 'Select a target chit group before saving imported rows.' });
+      return;
+    }
+
+    const importType: AiImportDocType =
+      body.importType === 'bids' || body.importType === 'payments' || body.importType === 'schedule'
+        ? body.importType
+        : 'schedule';
+
+    const rawRows = Array.isArray(body.rows) ? body.rows : [];
+    const includedRows = rawRows.filter((r) => r && r.included !== false);
+    if (includedRows.length === 0) {
+      res.status(400).json({ error: 'Select at least one row to confirm and save.' });
+      return;
+    }
+
+    const summary = await db.transaction(async (tx) => {
+      const groupRows = await tx.execute(
+        sql`SELECT * FROM chit_groups WHERE id = ${chitGroupId} FOR UPDATE`,
+      );
+      const groupRaw = groupRows.rows[0] as { id: string } | undefined;
+      if (!groupRaw) {
+        throw new Error('NOT_FOUND:Selected chit group was not found.');
+      }
+
+      const [group] = await tx
+        .select()
+        .from(chitGroups)
+        .where(eq(chitGroups.id, chitGroupId))
+        .limit(1);
+      if (!group) {
+        throw new Error('NOT_FOUND:Selected chit group was not found.');
+      }
+
+      const chitType: 'auction' | 'fixed' = group.chitType === 'fixed' ? 'fixed' : 'auction';
+
+      const [groupAuctions, groupMemberships] = await Promise.all([
+        tx
+          .select()
+          .from(auctions)
+          .where(eq(auctions.chitGroupId, group.id))
+          .orderBy(asc(auctions.monthNumber)),
+        tx
+          .select()
+          .from(memberships)
+          .where(eq(memberships.chitGroupId, group.id)),
+      ]);
+
+      const membershipIds = groupMemberships.map((m) => m.id);
+      const mcRows = membershipIds.length
+        ? await tx
+            .select({
+              membershipId: membershipCustomers.membershipId,
+              customerId: customers.id,
+              fullName: customers.fullName,
+              slotPosition: membershipCustomers.slotPosition,
+              isPrimary: membershipCustomers.isPrimary,
+            })
+            .from(membershipCustomers)
+            .innerJoin(customers, eq(membershipCustomers.customerId, customers.id))
+            .where(inArray(membershipCustomers.membershipId, membershipIds))
+            .orderBy(asc(membershipCustomers.slotPosition))
+        : [];
+
+      const mcByMembership = new Map<
+        string,
+        Array<{ customerId: string; fullName: string; isPrimary: boolean }>
+      >();
+      for (const link of mcRows) {
+        const list = mcByMembership.get(link.membershipId) ?? [];
+        list.push({
+          customerId: link.customerId,
+          fullName: link.fullName,
+          isPrimary: link.isPrimary,
+        });
+        mcByMembership.set(link.membershipId, list);
+      }
+
+      const membershipById = new Map(groupMemberships.map((m) => [m.id, m]));
+      const membershipBySlotNumber = new Map(
+        groupMemberships.map((m) => [m.membershipNumber, m]),
+      );
+      const auctionByMonth = new Map(groupAuctions.map((a) => [a.monthNumber, a]));
+      const wonMembershipToMonth = new Map<string, number>();
+      for (const a of groupAuctions) {
+        if (a.status === 'Finalized' && a.winningMembershipId) {
+          wonMembershipToMonth.set(a.winningMembershipId, a.monthNumber);
+        }
+      }
+
+      const resolveMembership = (row: AiImportedRow) => {
+        if (row.matchedMembershipId && isValidUuid(row.matchedMembershipId)) {
+          const found = membershipById.get(row.matchedMembershipId);
+          if (found) return found;
+        }
+        const slotNum = Number(row.slotNumber);
+        if (Number.isInteger(slotNum) && slotNum >= 1 && slotNum <= group.totalSlots) {
+          return membershipBySlotNumber.get(slotNum) ?? null;
+        }
+        return null;
+      };
+
+      const buildWinnerSnapshot = (membershipId: string, slotNumber: number) => {
+        const links = mcByMembership.get(membershipId) ?? [];
+        return links.map((l) => l.fullName).join(' & ') || `Slot #${slotNumber}`;
+      };
+
+      let finalizedCount = 0;
+      let updatedScheduleCount = 0;
+      let paymentsCreatedCount = 0;
+
+      if (importType === 'bids') {
+        const byMonth = new Map<number, AiImportedRow[]>();
+        for (const row of includedRows) {
+          const monthNum = Number(row.monthNumber);
+          if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > group.durationMonths) {
+            throw new Error(
+              `VALIDATION:Row "${row.memberName}" needs a valid Month (1–${group.durationMonths}).`,
+            );
+          }
+          const list = byMonth.get(monthNum) ?? [];
+          list.push(row);
+          byMonth.set(monthNum, list);
+        }
+
+        for (const [monthNum, batch] of byMonth.entries()) {
+          const targetAuction = auctionByMonth.get(monthNum);
+          if (!targetAuction) {
+            throw new Error(`NOT_FOUND:Month ${monthNum} schedule record was not found.`);
+          }
+          if (targetAuction.status === 'Finalized') {
+            throw new Error(
+              `CONFLICT:Month ${monthNum} in "${group.name}" is already finalized. Uncheck Month ${monthNum} rows before saving.`,
+            );
+          }
+
+          const winnerRow = batch.find((r) => r.isWinner) ?? (batch.length === 1 ? batch[0] : null);
+          if (!winnerRow) {
+            throw new Error(
+              `VALIDATION:Select the winning bid row for Month ${monthNum} before confirming.`,
+            );
+          }
+
+          const winMembership = resolveMembership(winnerRow);
+          if (!winMembership) {
+            throw new Error(
+              `VALIDATION:Link Month ${monthNum} winning bidder "${winnerRow.memberName}" to an enrolled slot.`,
+            );
+          }
+          if (winMembership.status === 'Withdrawn') {
+            throw new Error(
+              `VALIDATION:Slot #${winMembership.membershipNumber} is withdrawn and cannot receive a payout.`,
+            );
+          }
+
+          const priorWonMonth = wonMembershipToMonth.get(winMembership.id);
+          if (priorWonMonth && priorWonMonth !== monthNum) {
+            throw new Error(
+              `CONFLICT:Slot #${winMembership.membershipNumber} already received the payout in Month ${priorWonMonth}.`,
+            );
+          }
+
+          const rawBidVal = Number(winnerRow.discountOrBid);
+          const customBidAmount =
+            chitType === 'auction' && Number.isFinite(rawBidVal) && rawBidVal > 0
+              ? rawBidVal.toFixed(2)
+              : null;
+
+          let calc;
+          try {
+            calc = calculateAuction({
+              chitAmount: group.chitAmount,
+              totalSlots: group.totalSlots,
+              durationMonths: group.durationMonths,
+              monthNumber: monthNum,
+              ownerCommission: group.ownerCommission,
+              chitType,
+              customBidAmount,
+            });
+          } catch (err) {
+            throw new Error(
+              `VALIDATION:Month ${monthNum}: ${err instanceof Error ? err.message : 'Invalid bid calculation.'}`,
+            );
+          }
+
+          if (new Decimal(calc.cashInHand).lt(0)) {
+            throw new Error(
+              `VALIDATION:Month ${monthNum} bid amount results in a negative Cash in Hand.`,
+            );
+          }
+
+          const winnerSnapshot = buildWinnerSnapshot(
+            winMembership.id,
+            winMembership.membershipNumber,
+          );
+          const extractedBids: ExtractedBidItem[] = batch.map((r) => {
+            const resolved = resolveMembership(r);
+            const rawAmt = Number.isFinite(Number(r.amount)) ? Number(r.amount) : 0;
+            const discAmt = Number.isFinite(Number(r.discountOrBid)) ? Number(r.discountOrBid) : 0;
+            return {
+              participantName: r.memberName.trim().slice(0, 120) || 'Member',
+              rawAmount: rawAmt > 0 ? rawAmt : discAmt,
+              discountAmount: discAmt,
+              matchedMembershipId: resolved?.id ?? null,
+              matchedSlotNumber: resolved?.membershipNumber ?? r.slotNumber ?? null,
+              matchedMemberName: resolved
+                ? buildWinnerSnapshot(resolved.id, resolved.membershipNumber)
+                : null,
+              confidence: resolved ? 'high' : 'none',
+              score: resolved ? 1 : 0,
+            };
+          });
+
+          const payoutDate =
+            winnerRow.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(winnerRow.paymentDate)
+              ? winnerRow.paymentDate
+              : todayISO();
+
+          await tx
+            .update(auctions)
+            .set({
+              status: 'Finalized',
+              actualAuctionDate: payoutDate,
+              winningMembershipId: winMembership.id,
+              winningCustomersSnapshot: winnerSnapshot,
+              isSpecialMonth: calc.isSpecialMonth,
+              chitAmountSnapshot: calc.chitAmount,
+              totalSlotsSnapshot: calc.totalSlots,
+              durationMonthsSnapshot: calc.durationMonths,
+              interestRateSnapshot: calc.interestRate,
+              interestAmount: calc.interestAmount,
+              discountAmount: calc.discountAmount,
+              afterDiscountAmount: calc.afterDiscountAmount,
+              monthlyPayPerSlot: calc.monthlyPayPerSlot,
+              ownerCommission: calc.ownerCommission,
+              cashInHand: calc.cashInHand,
+              winningBidAmount: calc.winningBidAmount,
+              extractedBidsJson: JSON.stringify(extractedBids),
+              remarks:
+                winnerRow.notes ||
+                `Imported via AI${body.sourceFileName ? ` (${body.sourceFileName})` : ''}`,
+              finalizedBy: req.profile!.id,
+              finalizedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(auctions.id, targetAuction.id));
+
+          wonMembershipToMonth.set(winMembership.id, monthNum);
+          finalizedCount++;
+        }
+      } else if (importType === 'schedule') {
+        for (const row of includedRows) {
+          const monthNum = Number(row.monthNumber);
+          if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > group.durationMonths) {
+            throw new Error(
+              `VALIDATION:Row "${row.memberName}" needs a valid Month (1–${group.durationMonths}).`,
+            );
+          }
+          const targetAuction = auctionByMonth.get(monthNum);
+          if (!targetAuction) {
+            throw new Error(`NOT_FOUND:Month ${monthNum} schedule record was not found.`);
+          }
+
+          if (targetAuction.status === 'Finalized') {
+            // Do not overwrite locked snapshots on already-finalized months
+            continue;
+          }
+
+          const targetMembership = resolveMembership(row);
+          if (targetMembership && targetMembership.status === 'Withdrawn') {
+            throw new Error(
+              `VALIDATION:Slot #${targetMembership.membershipNumber} is withdrawn and cannot be assigned for Month ${monthNum}.`,
+            );
+          }
+
+          if (row.isWinner) {
+            if (!targetMembership) {
+              throw new Error(
+                `VALIDATION:Link Month ${monthNum} recipient "${row.memberName}" to an enrolled slot before finalizing.`,
+              );
+            }
+            const priorWonMonth = wonMembershipToMonth.get(targetMembership.id);
+            if (priorWonMonth && priorWonMonth !== monthNum) {
+              throw new Error(
+                `CONFLICT:Slot #${targetMembership.membershipNumber} already receives the payout in Month ${priorWonMonth}.`,
+              );
+            }
+
+            // Strictly preserve Fixed 1.4% monthly rules when group is Fixed
+            const rawBidVal = Number(row.discountOrBid);
+            const customBidAmount =
+              chitType === 'auction' && Number.isFinite(rawBidVal) && rawBidVal > 0
+                ? rawBidVal.toFixed(2)
+                : null;
+
+            let calc;
+            try {
+              calc = calculateAuction({
+                chitAmount: group.chitAmount,
+                totalSlots: group.totalSlots,
+                durationMonths: group.durationMonths,
+                monthNumber: monthNum,
+                ownerCommission: group.ownerCommission,
+                chitType,
+                customBidAmount,
+              });
+            } catch (err) {
+              throw new Error(
+                `VALIDATION:Month ${monthNum}: ${err instanceof Error ? err.message : 'Invalid schedule calculation.'}`,
+              );
+            }
+
+            if (new Decimal(calc.cashInHand).lt(0)) {
+              throw new Error(
+                `VALIDATION:Month ${monthNum} discount/bid results in a negative Cash in Hand.`,
+              );
+            }
+
+            const winnerSnapshot = buildWinnerSnapshot(
+              targetMembership.id,
+              targetMembership.membershipNumber,
+            );
+            const payoutDate =
+              row.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(row.paymentDate)
+                ? row.paymentDate
+                : targetAuction.scheduledDate;
+
+            await tx
+              .update(auctions)
+              .set({
+                status: 'Finalized',
+                actualAuctionDate: payoutDate,
+                winningMembershipId: targetMembership.id,
+                winningCustomersSnapshot: winnerSnapshot,
+                isSpecialMonth: calc.isSpecialMonth,
+                chitAmountSnapshot: calc.chitAmount,
+                totalSlotsSnapshot: calc.totalSlots,
+                durationMonthsSnapshot: calc.durationMonths,
+                interestRateSnapshot: calc.interestRate,
+                interestAmount: calc.interestAmount,
+                discountAmount: calc.discountAmount,
+                afterDiscountAmount: calc.afterDiscountAmount,
+                monthlyPayPerSlot: calc.monthlyPayPerSlot,
+                ownerCommission: calc.ownerCommission,
+                cashInHand: calc.cashInHand,
+                winningBidAmount: calc.winningBidAmount,
+                remarks: row.notes || targetAuction.remarks,
+                finalizedBy: req.profile!.id,
+                finalizedAt: new Date(),
+                updatedAt: new Date(),
+              })
+              .where(eq(auctions.id, targetAuction.id));
+
+            wonMembershipToMonth.set(targetMembership.id, monthNum);
+            finalizedCount++;
+          } else {
+            // Update scheduled recipient alignment, date, or remarks without altering Fixed 1.4% rules
+            const nextDate =
+              row.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(row.paymentDate)
+                ? row.paymentDate
+                : targetAuction.scheduledDate;
+            const nextSnapshot = targetMembership
+              ? buildWinnerSnapshot(targetMembership.id, targetMembership.membershipNumber)
+              : targetAuction.winningCustomersSnapshot;
+
+            await tx
+              .update(auctions)
+              .set({
+                scheduledDate: nextDate,
+                winningMembershipId: targetMembership
+                  ? targetMembership.id
+                  : targetAuction.winningMembershipId,
+                winningCustomersSnapshot: nextSnapshot,
+                remarks: row.notes || targetAuction.remarks,
+                updatedAt: new Date(),
+              })
+              .where(eq(auctions.id, targetAuction.id));
+
+            updatedScheduleCount++;
+          }
+        }
+      } else {
+        // Member Payment List import -> insert into payment_records
+        for (const row of includedRows) {
+          const monthNum = Number(row.monthNumber);
+          if (!Number.isInteger(monthNum) || monthNum < 1 || monthNum > group.durationMonths) {
+            throw new Error(
+              `VALIDATION:Payment row "${row.memberName}" needs a valid Month (1–${group.durationMonths}).`,
+            );
+          }
+          const targetAuction = auctionByMonth.get(monthNum);
+          if (!targetAuction) {
+            throw new Error(`NOT_FOUND:Month ${monthNum} schedule record was not found.`);
+          }
+
+          const targetMembership = resolveMembership(row);
+          if (!targetMembership) {
+            throw new Error(
+              `VALIDATION:Match payment row "${row.memberName}" to an enrolled membership slot before saving.`,
+            );
+          }
+
+          let amountDec: Decimal;
+          try {
+            amountDec = new Decimal(String(row.amount ?? '').trim()).toDecimalPlaces(
+              2,
+              Decimal.ROUND_HALF_UP,
+            );
+          } catch {
+            throw new Error(
+              `VALIDATION:Enter a valid payment amount for "${row.memberName}" (Month ${monthNum}).`,
+            );
+          }
+          if (amountDec.lte(0)) {
+            throw new Error(
+              `VALIDATION:Payment amount must be greater than ₹0 for "${row.memberName}" (Month ${monthNum}).`,
+            );
+          }
+
+          const links = mcByMembership.get(targetMembership.id) ?? [];
+          if (links.length === 0) {
+            throw new Error(
+              `VALIDATION:Slot #${targetMembership.membershipNumber} has no linked member profile.`,
+            );
+          }
+          const chosenCustomer =
+            (row.matchedCustomerId
+              ? links.find((l) => l.customerId === row.matchedCustomerId)
+              : null) ??
+            links.find((l) => l.isPrimary) ??
+            links[0];
+
+          const paymentDate =
+            row.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(row.paymentDate)
+              ? row.paymentDate
+              : todayISO();
+          const paymentMethod = ['Cash', 'UPI', 'Bank Transfer', 'Other'].includes(
+            row.paymentMethod,
+          )
+            ? row.paymentMethod
+            : 'UPI';
+
+          const existingPayments = await tx
+            .select({ amount: paymentRecords.amount })
+            .from(paymentRecords)
+            .where(
+              and(
+                eq(paymentRecords.auctionId, targetAuction.id),
+                eq(paymentRecords.membershipId, targetMembership.id),
+              ),
+            );
+
+          const expectedStr =
+            targetAuction.status === 'Finalized' && targetAuction.monthlyPayPerSlot
+              ? targetAuction.monthlyPayPerSlot
+              : calculateAuction({
+                  chitAmount: group.chitAmount,
+                  totalSlots: group.totalSlots,
+                  durationMonths: group.durationMonths,
+                  monthNumber: targetAuction.monthNumber,
+                  ownerCommission: group.ownerCommission,
+                  chitType,
+                }).monthlyPayPerSlot;
+
+          const projected = new Decimal(sumMoney(existingPayments.map((p) => p.amount))).plus(
+            amountDec,
+          );
+          const isOverpayment = projected.gt(new Decimal(expectedStr));
+
+          await tx.insert(paymentRecords).values({
+            chitGroupId: group.id,
+            auctionId: targetAuction.id,
+            monthNumber: targetAuction.monthNumber,
+            membershipId: targetMembership.id,
+            paidByCustomerId: chosenCustomer.customerId,
+            amount: amountDec.toFixed(2),
+            paymentDate,
+            paymentMethod,
+            referenceNumber: '',
+            remarks:
+              row.notes ||
+              `Imported via AI${body.sourceFileName ? ` (${body.sourceFileName})` : ''}`,
+            receiptFileId: null,
+            isOverpaymentApproved: isOverpayment,
+            excessHandling: isOverpayment ? 'Approved during AI payment list import' : '',
+            recordedBy: req.profile!.id,
+            updatedBy: req.profile!.id,
+          });
+
+          paymentsCreatedCount++;
+        }
+      }
+
+      if (
+        finalizedCount > 0 &&
+        (group.status === 'Upcoming' || group.status === 'Registration Open')
+      ) {
+        await tx
+          .update(chitGroups)
+          .set({ status: 'Active', updatedAt: new Date() })
+          .where(eq(chitGroups.id, group.id));
+      }
+
+      return {
+        groupName: group.name,
+        finalizedCount,
+        updatedScheduleCount,
+        paymentsCreatedCount,
+      };
+    });
+
+    const parts: string[] = [];
+    if (summary.finalizedCount > 0) {
+      parts.push(`finalized ${summary.finalizedCount} month(s)`);
+    }
+    if (summary.updatedScheduleCount > 0) {
+      parts.push(`updated ${summary.updatedScheduleCount} scheduled row(s)`);
+    }
+    if (summary.paymentsCreatedCount > 0) {
+      parts.push(`recorded ${summary.paymentsCreatedCount} payment(s)`);
+    }
+
+    const actionSummary =
+      parts.length > 0
+        ? `AI import for "${summary.groupName}": ${parts.join(', ')}.`
+        : `No changes were needed for "${summary.groupName}" (finalized months are preserved).`;
+
+    await recordAuditLog({
+      actor: req.profile,
+      action: 'AI_SCHEDULE_IMPORT',
+      entityType: 'chit_group',
+      entityId: chitGroupId,
+      summary: actionSummary,
+      details: {
+        importType,
+        sourceFileName: body.sourceFileName ?? '',
+        ...summary,
+      },
+    });
+
+    res.json({
+      message: actionSummary,
+      finalizedCount: summary.finalizedCount,
+      updatedScheduleCount: summary.updatedScheduleCount,
+      paymentsCreatedCount: summary.paymentsCreatedCount,
+    });
+  } catch (error) {
+    if (error instanceof Error) {
+      if (error.message.startsWith('NOT_FOUND:')) {
+        res.status(404).json({ error: error.message.slice('NOT_FOUND:'.length) });
+        return;
+      }
+      if (error.message.startsWith('CONFLICT:')) {
+        res.status(409).json({ error: error.message.slice('CONFLICT:'.length) });
+        return;
+      }
+      if (error.message.startsWith('VALIDATION:')) {
+        res.status(400).json({ error: error.message.slice('VALIDATION:'.length) });
+        return;
+      }
+    }
+    handleDbError(res, error, 'Unable to save imported records.');
   }
 });
 

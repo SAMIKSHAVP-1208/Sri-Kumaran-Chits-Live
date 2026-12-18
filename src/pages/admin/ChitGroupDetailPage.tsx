@@ -9,6 +9,7 @@ import {
   FileUp,
   Pencil,
   Plus,
+  Sparkles,
   UserMinus,
   UserPlus,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import { Modal } from '../../components/Modal';
 import { PaymentRecordModal } from '../../components/PaymentRecordModal';
 import { PayoutRecordModal } from '../../components/PayoutRecordModal';
 import { ReassignRecipientModal } from '../../components/ReassignRecipientModal';
+import { ScheduleAiImportModal } from '../../components/ScheduleAiImportModal';
 import { EmptyState, NoticeBanner, TableSkeleton } from '../../components/UiStates';
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../../services/api';
 import type {
@@ -171,8 +173,9 @@ export function ChitGroupDetailPage() {
   const [expandedPayoutId, setExpandedPayoutId] = useState<string | null>(null);
   const [payoutModalRow, setPayoutModalRow] = useState<WinnerPayoutSummaryRow | null>(null);
 
-  // Document viewer
+  // Document viewer & AI import
   const [viewFile, setViewFile] = useState<{ id: string; name: string } | null>(null);
+  const [aiImportOpen, setAiImportOpen] = useState(false);
 
   const loadDetail = useCallback(async () => {
     if (!id) return;
@@ -642,7 +645,17 @@ export function ChitGroupDetailPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {g.status !== 'Closed' && (
+            <button
+              type="button"
+              onClick={() => setAiImportOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-white bg-navy-900 hover:bg-navy-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-amber-300" />
+              Import from Image / PDF (AI)
+            </button>
+          )}
           {g.status !== 'Closed' && (
             <button
               type="button"
@@ -1038,17 +1051,29 @@ export function ChitGroupDetailPage() {
             }}
             className="hidden"
           />
-          <div className="px-6 py-4 border-b border-slate-200">
-            <h3 className="text-sm font-semibold text-slate-900">
-              {g.chitType === 'fixed'
-                ? 'Monthly Schedule & Payouts'
-                : 'Monthly Schedule & Results'}
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              {g.chitType === 'fixed'
-                ? `Fixed 1.4% monthly formula using Month # (1–${g.durationMonths}), ${g.totalSlots} total slots, and ${formatINR(g.ownerCommission)} commission (₹0 discount & commission on Month 2${g.durationMonths > 2 ? ` & Month ${g.durationMonths}` : ''}). Finalized rows show locked snapshots.`
-                : `Calculations use Month # (M) and ${g.totalSlots} total slots (N). Finalized rows show locked snapshots.`}
-            </p>
+          <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                {g.chitType === 'fixed'
+                  ? 'Monthly Schedule & Payouts'
+                  : 'Monthly Schedule & Results'}
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {g.chitType === 'fixed'
+                  ? `Fixed 1.4% monthly formula using Month # (1–${g.durationMonths}), ${g.totalSlots} total slots, and ${formatINR(g.ownerCommission)} commission (₹0 discount & commission on Month 2${g.durationMonths > 2 ? ` & Month ${g.durationMonths}` : ''}). Finalized rows show locked snapshots.`
+                  : `Calculations use Month # (M) and ${g.totalSlots} total slots (N). Finalized rows show locked snapshots.`}
+              </p>
+            </div>
+            {g.status !== 'Closed' && (
+              <button
+                type="button"
+                onClick={() => setAiImportOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-navy-900 hover:bg-navy-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                Import from Image / PDF (AI)
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -2239,6 +2264,20 @@ export function ChitGroupDetailPage() {
       />
 
       <DocumentViewerModal file={viewFile} onClose={() => setViewFile(null)} />
+
+      <ScheduleAiImportModal
+        open={aiImportOpen}
+        onClose={() => setAiImportOpen(false)}
+        chitGroups={[g]}
+        defaultGroupId={g.id}
+        initialMemberships={slotList}
+        lockGroupSelection
+        onSaved={(msg) => {
+          setSuccess(msg);
+          void loadDetail();
+          if (activeTab === 'collections') void loadCollections();
+        }}
+      />
     </div>
   );
 }

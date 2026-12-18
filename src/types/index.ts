@@ -323,3 +323,31 @@ export interface PendingLoginItem {
   status: ProfileStatus;
   createdAt: string;
 }
+
+export type AiImportDocType = 'schedule' | 'bids' | 'payments';
+
+export interface AiImportedRow {
+  id: string;
+  included: boolean;
+  memberName: string;
+  slotNumber: number | null;
+  monthNumber: number | null;
+  amount: string;
+  discountOrBid: string;
+  paymentDate: string;
+  paymentMethod: PaymentMethod;
+  isWinner: boolean;
+  notes: string;
+  matchedMembershipId: string | null;
+  matchedCustomerId: string | null;
+  matchedMemberName: string | null;
+  matchConfidence: 'high' | 'medium' | 'low' | 'none';
+}
+
+export interface AiScheduleImportParseResponse {
+  detectedType: AiImportDocType;
+  suggestedGroupId: string | null;
+  summaryNotes: string;
+  rows: AiImportedRow[];
+}
+

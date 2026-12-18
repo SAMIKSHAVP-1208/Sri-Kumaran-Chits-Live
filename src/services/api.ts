@@ -1,5 +1,10 @@
 import { authFetch } from '../lib/firebase';
-import type { ParsedAuctionProofResult } from '../types';
+import type {
+  AiImportDocType,
+  AiImportedRow,
+  AiScheduleImportParseResponse,
+  ParsedAuctionProofResult,
+} from '../types';
 
 export class ApiError extends Error {
   status: number;
@@ -116,3 +121,32 @@ export async function parseAuctionProof(
   return parseResponse<ParsedAuctionProofResult>(res);
 }
 
+export async function parseScheduleImportFile(params: {
+  file: File;
+  chitGroupId?: string | null;
+  importHint?: 'auto' | AiImportDocType;
+}): Promise<AiScheduleImportParseResponse> {
+  const form = new FormData();
+  form.append('file', params.file);
+  if (params.chitGroupId) form.append('chitGroupId', params.chitGroupId);
+  if (params.importHint) form.append('importHint', params.importHint);
+  const res = await authFetch('/api/admin/schedule-import/parse', {
+    method: 'POST',
+    body: form,
+  });
+  return parseResponse<AiScheduleImportParseResponse>(res);
+}
+
+export async function confirmScheduleImport(params: {
+  chitGroupId: string;
+  importType: AiImportDocType;
+  rows: AiImportedRow[];
+  sourceFileName?: string;
+}): Promise<{
+  message: string;
+  finalizedCount: number;
+  updatedScheduleCount: number;
+  paymentsCreatedCount: number;
+}> {
+  return apiPost('/api/admin/schedule-import/confirm', params);
+}
